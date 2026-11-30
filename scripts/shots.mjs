@@ -19,6 +19,7 @@ try {
 
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 1 });
   await page.goto(base);
+  page.setDefaultTimeout(180000);
   await page.waitForTimeout(800);
   await page.waitForFunction(
     () => {
@@ -34,37 +35,40 @@ try {
       return lit > 20;
     },
     undefined,
-    { timeout: 30000 },
+    { timeout: 120000 },
   );
   await page.waitForTimeout(300);
-  await page.screenshot({ path: 'docs/hero.png' });
+  await page.screenshot({ path: 'docs/hero.png', timeout: 180000 });
 
   await page.goto(base);
+  page.setDefaultTimeout(180000);
   await page.waitForTimeout(600);
   const stage = await page.locator('#schematic').boundingBox();
   if (stage) {
     await page.mouse.click(stage.x + stage.width * 0.71, stage.y + stage.height * 0.52);
     await page.waitForTimeout(1100);
-    await page.screenshot({ path: 'docs/alu.png' });
+    await page.screenshot({ path: 'docs/alu.png', timeout: 180000 });
     await page.mouse.click(stage.x + stage.width * 0.271, stage.y + stage.height * 0.406);
     await page.waitForTimeout(1100);
-    await page.screenshot({ path: 'docs/gates.png' });
+    await page.screenshot({ path: 'docs/gates.png', timeout: 180000 });
   }
 
   await page.goto(base);
+  page.setDefaultTimeout(180000);
   await page.waitForTimeout(500);
   await page.click('#tour');
   await page.waitForTimeout(1200);
-  await page.screenshot({ path: 'docs/tour.png' });
-  await page.screenshot({ path: 'docs/nand.png' });
+  await page.screenshot({ path: 'docs/tour.png', timeout: 180000 });
+  await page.screenshot({ path: 'docs/nand.png', timeout: 180000 });
 
   await page.goto(base);
+  page.setDefaultTimeout(180000);
   await page.waitForTimeout(600);
   await page.click('#theme');
   await page.click('#memory-panel summary');
   await page.click('#gates-panel summary');
   await page.waitForTimeout(500);
-  await page.screenshot({ path: 'docs/dark.png' });
+  await page.screenshot({ path: 'docs/dark.png', timeout: 180000 });
 
   const mobile = await browser.newPage({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 1 });
   await mobile.goto(base);
