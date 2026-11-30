@@ -1,0 +1,9 @@
+node_modules/
+dist/
+target/
+test-results/
+playwright-report/
+.commandcode/
+.agent-done
+.DS_Store
+*.log
