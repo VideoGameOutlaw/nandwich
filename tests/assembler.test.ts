@@ -129,3 +129,13 @@ test('reserved words disassemble to .word and round-trip', () => {
   assert.deepEqual(r.diagnostics, []);
   assert.equal(r.code[0], 0xffff);
 });
+
+test('missing operands are errors and columns point at the fault', () => {
+  for (const line of ['ADD R1,,R2', 'LI R0, 1,', 'LI R0, ']) {
+    assert.ok(assemble(line).diagnostics.length > 0, line);
+  }
+  assert.ok(assemble('.data 0\n.byte 1,,2').diagnostics.length > 0);
+  const bogus = assemble('      BOGUS R1').diagnostics[0]!;
+  assert.deepEqual([bogus.line, bogus.column], [1, 7]);
+  assert.equal(assemble('  ADD R0, R9').diagnostics[0]!.column, 11);
+});

@@ -21,18 +21,25 @@ export function xor(c: Circuit, a: Wire, b: Wire): Wire {
   return c.xor(a, b);
 }
 
+/** Balanced tree, so n terms cost about log2(n) levels rather than n. */
+function tree(wires: Wire[], join: (a: Wire, b: Wire) => Wire, name: string): Wire {
+  if (wires.length === 0) throw new Error(`${name} needs at least one wire`);
+  let layer = wires.slice();
+  while (layer.length > 1) {
+    const next: Wire[] = [];
+    for (let i = 0; i + 1 < layer.length; i += 2) next.push(join(layer[i]!, layer[i + 1]!));
+    if (layer.length % 2 === 1) next.push(layer[layer.length - 1]!);
+    layer = next;
+  }
+  return layer[0]!;
+}
+
 export function andAll(c: Circuit, wires: Wire[]): Wire {
-  if (wires.length === 0) throw new Error('andAll needs at least one wire');
-  let acc = wires[0]!;
-  for (let i = 1; i < wires.length; i++) acc = c.and(acc, wires[i]!);
-  return acc;
+  return tree(wires, (a, b) => c.and(a, b), 'andAll');
 }
 
 export function orAll(c: Circuit, wires: Wire[]): Wire {
-  if (wires.length === 0) throw new Error('orAll needs at least one wire');
-  let acc = wires[0]!;
-  for (let i = 1; i < wires.length; i++) acc = c.or(acc, wires[i]!);
-  return acc;
+  return tree(wires, (a, b) => c.or(a, b), 'orAll');
 }
 
 export function halfAdder(c: Circuit, a: Wire, b: Wire): AdderResult {
@@ -61,7 +68,7 @@ export function rippleAdder(c: Circuit, a: Wire[], b: Wire[], cin: Wire): AdderR
   return { sum, carry };
 }
 
-interface Cla4 {
+export interface Cla4 {
   sum: Wire[];
   carry: Wire;
   groupGenerate: Wire;
@@ -72,7 +79,7 @@ interface Cla4 {
  * Four-bit carry-lookahead block. Carries are expressed directly from
  * generate/propagate terms rather than chained through each full adder.
  */
-function cla4(c: Circuit, a: Wire[], b: Wire[], cin: Wire): Cla4 {
+export function cla4(c: Circuit, a: Wire[], b: Wire[], cin: Wire): Cla4 {
   const p: Wire[] = [];
   const g: Wire[] = [];
   for (let i = 0; i < 4; i++) {
@@ -106,6 +113,18 @@ function cla4(c: Circuit, a: Wire[], b: Wire[], cin: Wire): Cla4 {
 }
 
 /** Two 4-bit lookahead blocks; the second uses the first block's carry. */
+/** Subtract one: the borrow ripples while the lower bits are all zero. */
+export function decrementer(c: Circuit, a: Wire[]): AdderResult {
+  const sum: Wire[] = [c.not(a[0]!)];
+  let borrow: Wire = sum[0]!;
+  for (let i = 1; i < a.length; i++) {
+    const n = c.not(a[i]!);
+    sum.push(c.xor(a[i]!, borrow));
+    borrow = c.and(n, borrow);
+  }
+  return { sum, carry: borrow };
+}
+
 export function claAdder(c: Circuit, a: Wire[], b: Wire[], cin: Wire): AdderResult {
   if (a.length !== 8 || b.length !== 8) throw new Error('claAdder expects 8-bit operands');
   const low = cla4(c, a.slice(0, 4), b.slice(0, 4), cin);
@@ -191,6 +210,7 @@ export function mux4(c: Circuit, sel: Wire[], inputs: Wire[]): Wire {
  * state on the rising edge.
  */
 export function dff(c: Circuit, d: Wire, clk: Wire, clkBar: Wire): Wire {
+  const first = c.gates;
   const dBar = c.rawNand(d, d);
   const sMaster = c.rawNand(d, clkBar);
   const rMaster = c.rawNand(dBar, clkBar);
@@ -206,6 +226,7 @@ export function dff(c: Circuit, d: Wire, clk: Wire, clkBar: Wire): Wire {
   c.rawNand(sSlave, qbSlave, qSlave);
   c.rawNand(rSlave, qSlave, qbSlave);
 
+  c.flipFlop(d, qSlave, first);
   c.seed(qMaster, 0);
   c.seed(qbMaster, 1);
   c.seed(qSlave, 0);
@@ -221,15 +242,17 @@ export function register(
   d: Wire[],
   load: Wire,
 ): Wire[] {
-  return d.map((bit) => {
-    const dIn = c.newWire();
-    const q = dff(c, dIn, clk, clkBar);
-    const ns = c.not(load);
-    const a = c.nand(q, ns);
-    const b = c.nand(bit, load);
-    c.nand(a, b, dIn);
-    return q;
-  });
+  return d.map((bit) => registerBit(c, clk, clkBar, bit, load));
+}
+
+export function registerBit(c: Circuit, clk: Wire, clkBar: Wire, bit: Wire, load: Wire): Wire {
+  const dIn = c.newWire();
+  const q = dff(c, dIn, clk, clkBar);
+  const ns = c.not(load);
+  const a = c.nand(q, ns);
+  const b = c.nand(bit, load);
+  c.nand(a, b, dIn);
+  return q;
 }
 
 /** Register that captures every rising edge. */

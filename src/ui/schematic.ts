@@ -1,4 +1,8 @@
-import type { BlockInfo, GateCpu, WireBus } from '../core/cpu.ts';
+import type { BlockInfo, GateCpu } from '../core/cpu.ts';
+import { Drafter, type Drawing } from '../layout/drawing.ts';
+import { DARK, LIGHT, Sheet, type Overlay, type Palette } from './painter.ts';
+
+export type { Overlay } from './painter.ts';
 
 export interface Rect {
   x: number;
@@ -7,21 +11,17 @@ export interface Rect {
   h: number;
 }
 
-interface GatePlacement {
-  gate: number;
-  rect: Rect;
-  inA: { x: number; y: number };
-  inB: { x: number; y: number };
-  out: { x: number; y: number };
-}
-
 export interface SceneNode {
   info: BlockInfo;
   rect: Rect;
+  /** World units per drawing unit. */
+  scale: number;
   depth: number;
   parent: SceneNode | null;
   children: SceneNode[];
-  gates: GatePlacement[] | null;
+  drawing: Drawing;
+  sheet: Sheet;
+  gateCount: number;
 }
 
 export interface HoverInfo {
@@ -30,113 +30,12 @@ export interface HoverInfo {
   text: string;
 }
 
-interface Palette {
-  paper: string;
-  panel: string;
-  panelStrong: string;
-  ink: string;
-  ink2: string;
-  line: string;
-  high: string;
-  low: string;
-  gateFill: string;
-  grid: string;
-}
-
-const LIGHT: Palette = {
-  paper: '#edf5ea',
-  panel: '#f7fcf5',
-  panelStrong: '#e3efe1',
-  ink: '#173e2b',
-  ink2: '#4b705d',
-  line: '#a8c0b1',
-  high: '#d6401a',
-  low: '#3d6a55',
-  gateFill: '#fbfef9',
-  grid: 'rgba(23, 62, 43, 0.065)',
-};
-
-const DARK: Palette = {
-  paper: '#151917',
-  panel: '#1b211e',
-  panelStrong: '#222b26',
-  ink: '#d6e7dc',
-  ink2: '#8fb3a0',
-  line: '#3b4c43',
-  high: '#ff6a3d',
-  low: '#6f9582',
-  gateFill: '#202722',
-  grid: 'rgba(214, 231, 220, 0.05)',
-};
-
-const ROOT_RECT: Rect = { x: 0, y: 0, w: 1240, h: 1040 };
-
-const ROOT_LAYOUT: Record<string, Rect> = {
-  control: { x: 40, y: 40, w: 520, h: 300 },
-  regfile: { x: 600, y: 40, w: 600, h: 300 },
-  pc: { x: 40, y: 380, w: 520, h: 320 },
-  alu: { x: 600, y: 380, w: 600, h: 320 },
-  buses: { x: 40, y: 740, w: 520, h: 260 },
-  memory: { x: 600, y: 740, w: 600, h: 260 },
-};
-
-const GROUP_LAYOUTS: Record<string, Record<string, Rect>> = {
-  control: {
-    decoder: { x: 18, y: 50, w: 232, h: 100 },
-    'alu-control': { x: 270, y: 50, w: 232, h: 100 },
-    'branch-control': { x: 18, y: 180, w: 232, h: 100 },
-    flags: { x: 270, y: 180, w: 232, h: 100 },
-  },
-  alu: {
-    cla: { x: 18, y: 50, w: 270, h: 120 },
-    logic: { x: 18, y: 190, w: 270, h: 110 },
-    'result-mux': { x: 312, y: 50, w: 270, h: 250 },
-    'subtract-inc': { x: 0, y: 0, w: 0, h: 0 },
-  },
-  pc: {
-    'pc-register': { x: 16, y: 50, w: 230, h: 70 },
-    incrementer: { x: 270, y: 50, w: 230, h: 70 },
-    'ra-register': { x: 16, y: 140, w: 230, h: 70 },
-    'next-pc': { x: 270, y: 140, w: 230, h: 70 },
-    halt: { x: 16, y: 230, w: 230, h: 62 },
-  },
-};
-
-function rect(x: number, y: number, w: number, h: number): Rect {
-  return { x, y, w, h };
-}
+const WORLD_WIDTH = 1240;
+/** Time spent per frame on refreshing cached bitmaps. */
+const BITMAP_BUDGET_MS = 4;
 
 function inside(r: Rect, x: number, y: number): boolean {
   return x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h;
-}
-
-function inflate(r: Rect, amount: number): Rect {
-  return { x: r.x - amount, y: r.y - amount, w: r.w + amount * 2, h: r.h + amount * 2 };
-}
-
-function distanceToSegment(
-  px: number,
-  py: number,
-  ax: number,
-  ay: number,
-  bx: number,
-  by: number,
-): number {
-  const dx = bx - ax;
-  const dy = by - ay;
-  const length = dx * dx + dy * dy;
-  if (length === 0) return Math.hypot(px - ax, py - ay);
-  let t = ((px - ax) * dx + (py - ay) * dy) / length;
-  t = Math.max(0, Math.min(1, t));
-  return Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
-}
-
-interface BusSegment {
-  ax: number;
-  ay: number;
-  bx: number;
-  by: number;
-  bus: WireBus;
 }
 
 export class Schematic {
@@ -145,15 +44,15 @@ export class Schematic {
   private readonly cpu: GateCpu;
   private readonly root: SceneNode;
   private readonly nodeById = new Map<string, SceneNode>();
-  private readonly byId = new Map<string, BlockInfo>();
+  private readonly busNames = new Map<number, { label: string; bit: number; width: number }>();
   private palette: Palette = LIGHT;
-  private theme: 'light' | 'dark' = 'light';
+  private paletteKey = 'light';
   private width = 1;
   private height = 1;
   private dpr = 1;
   private zoom = 0.5;
-  private cx = ROOT_RECT.w / 2;
-  private cy = ROOT_RECT.h / 2;
+  private cx = 0;
+  private cy = 0;
   private running = false;
   private dirty = true;
   private raf = 0;
@@ -167,13 +66,16 @@ export class Schematic {
   private pinch: { distance: number; cx: number; cy: number; zoom: number } | null = null;
   private hasCamera = false;
   private userInteracted = false;
-  private readonly reduceMotion = typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
+  private readonly reduceMotion =
+    typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
   private focused: SceneNode;
-  private highlighted: { nodeId: string; gate: number } | null = null;
-  private hoverBus: BusSegment[] = [];
-  private hoverGates: Array<{ rect: Rect; text: string }> = [];
-  private hoverWires: Array<{ ax: number; ay: number; bx: number; by: number; text: string }> = [];
-  private hoverNode: Array<{ rect: Rect; text: string }> = [];
+  private highlighted: { node: SceneNode; gate: number } | null = null;
+  private overlay: Overlay | null = null;
+  private budgetEnd = 0;
+  private bitmapsPending = false;
+  private labels: Array<{ node: SceneNode; px: number }> = [];
+  /** Rolling mean of the time spent drawing a frame. */
+  frameMs = 0;
   private moveHandler: ((hover: HoverInfo | null) => void) | null = null;
   private focusHandler: ((path: SceneNode[]) => void) | null = null;
 
@@ -183,9 +85,21 @@ export class Schematic {
     this.canvas = canvas;
     this.ctx = ctx;
     this.cpu = cpu;
-    this.root = this.makeScene(cpu.blocks, ROOT_RECT, 0, null);
+    const w = cpu.wires;
+    const drafter = new Drafter(cpu.netlist, {
+      buses: cpu.buses,
+      deviceReads: new Set([
+        ...w.memAddr, ...w.memDataOut, ...w.outData, ...w.pc, w.memWrite, w.memRead, w.outWrite, w.halted,
+      ]),
+    });
+    for (const b of cpu.buses) {
+      b.wires.forEach((wire, bit) => {
+        if (!this.busNames.has(wire)) this.busNames.set(wire, { label: b.label, bit, width: b.wires.length });
+      });
+    }
+    const drawing = drafter.draw(cpu.blocks);
+    this.root = this.makeScene(drawing, 0, 0, WORLD_WIDTH / drawing.width, 0, null);
     this.focused = this.root;
-    this.index(this.root);
     this.resize();
     this.bind();
     const observer = new ResizeObserver(() => this.resize());
@@ -203,8 +117,8 @@ export class Schematic {
   }
 
   setTheme(theme: 'light' | 'dark'): void {
-    this.theme = theme;
     this.palette = theme === 'dark' ? DARK : LIGHT;
+    this.paletteKey = theme;
     this.requestRender();
   }
 
@@ -214,12 +128,20 @@ export class Schematic {
     else this.requestRender();
   }
 
+  /** Shows recorded values instead of the live netlist; null returns to live. */
+  setOverlay(overlay: Overlay | null): void {
+    this.overlay = overlay;
+    this.requestRender();
+  }
+
   requestRender(): void {
     this.dirty = true;
     this.ensureLoop();
   }
 
   cameraState(): { x: number; y: number; zoom: number } {
+    // A link copied during a flight should open at its destination.
+    if (this.animating) return { x: this.animTo.x, y: this.animTo.y, zoom: this.animTo.z };
     return { x: this.cx, y: this.cy, zoom: this.zoom };
   }
 
@@ -246,6 +168,10 @@ export class Schematic {
     return path;
   }
 
+  hasNode(id: string): boolean {
+    return this.nodeById.has(id);
+  }
+
   focusNode(id: string, animate = true): void {
     const node = this.nodeById.get(id);
     if (!node) return;
@@ -253,28 +179,28 @@ export class Schematic {
     this.highlighted = null;
     this.userInteracted = true;
     this.clearHover();
-    this.fitRect(node.rect, node.depth === 0 ? 26 : 34, animate && !this.reduceMotion);
+    this.fitRect(node.rect, node.depth === 0 ? 26 : 44, animate && !this.reduceMotion);
     this.emitFocus();
   }
 
   focusGate(id: string, gateIndex = 0): void {
-    const node = this.nodeById.get(id);
+    let node = this.nodeById.get(id);
+    while (node && node.children.length > 0) node = node.children[0];
     if (!node) return;
-    const gates = this.ensureGates(node);
-    if (gates.length === 0) {
+    const item = node.drawing.gates[Math.min(gateIndex, node.drawing.gates.length - 1)];
+    if (!item) {
       this.focusNode(id);
       return;
     }
-    const item = gates[Math.min(gateIndex, gates.length - 1)]!;
-    const target = {
-      x: item.rect.x + item.rect.w / 2,
-      y: item.rect.y + item.rect.h / 2,
-      z: Math.max(16, this.zoom),
-    };
     this.focused = node;
-    this.highlighted = { nodeId: id, gate: item.gate };
+    this.highlighted = { node, gate: item.gate };
     this.userInteracted = true;
-    this.flyTo(target.x, target.y, target.z, !this.reduceMotion);
+    this.flyTo(
+      node.rect.x + (item.x + 24) * node.scale,
+      node.rect.y + (item.y + 12) * node.scale,
+      this.clampZoom(2.6 / node.scale),
+      !this.reduceMotion,
+    );
     this.emitFocus();
   }
 
@@ -286,7 +212,7 @@ export class Schematic {
     this.focused = this.root;
     this.highlighted = null;
     this.clearHover();
-    this.fitRect(ROOT_RECT, this.width < 700 ? 8 : 30, animate && !this.reduceMotion);
+    this.fitRect(this.root.rect, this.width < 700 ? 8 : 30, animate && !this.reduceMotion);
     this.emitFocus();
   }
 
@@ -299,49 +225,31 @@ export class Schematic {
     this.focusHandler?.(this.focusPath());
   }
 
-  private index(node: SceneNode): void {
-    this.nodeById.set(node.info.id, node);
-    this.byId.set(node.info.id, node.info);
-    for (const child of node.children) this.index(child);
-  }
-
-  private makeScene(info: BlockInfo, r: Rect, depth: number, parent: SceneNode | null): SceneNode {
-    const node: SceneNode = { info, rect: r, depth, parent, children: [], gates: null };
-    const layout = GROUP_LAYOUTS[info.id];
-    const count = info.children.length;
-    info.children.forEach((child, i) => {
-      let cr: Rect;
-      if (info.id === 'cpu' && ROOT_LAYOUT[child.id]) cr = ROOT_LAYOUT[child.id]!;
-      else if (layout && layout[child.id] && layout[child.id]!.w > 0) cr = layout[child.id]!;
-      else if (info.id === 'regfile') {
-        if (i < 8) {
-          const col = i % 4;
-          const row = Math.floor(i / 4);
-          cr = rect(r.x + 10 + col * 146, r.y + 46 + row * 68, 136, 60);
-        } else {
-          cr = rect(r.x + 10 + (i - 8) * 292, r.y + 198, 278, 88);
-        }
-      } else {
-        const cols = Math.max(1, Math.ceil(Math.sqrt(count)));
-        const rows = Math.max(1, Math.ceil(count / cols));
-        const gap = 8;
-        const w = (r.w - gap * (cols + 1)) / cols;
-        const h = (r.h - 42 - gap * (rows + 1)) / rows;
-        const col = i % cols;
-        const row = Math.floor(i / cols);
-        cr = rect(r.x + gap + col * (w + gap), r.y + 34 + gap + row * (h + gap), w, h);
-      }
-      if (layout && layout[child.id]) cr = layout[child.id]!;
-      if (info.id !== 'cpu' && info.id !== 'regfile' && layout && layout[child.id]) {
-        cr = {
-          x: r.x + cr.x,
-          y: r.y + cr.y,
-          w: cr.w,
-          h: cr.h,
-        };
-      }
-      node.children.push(this.makeScene(child, cr, depth + 1, node));
-    });
+  private makeScene(
+    drawing: Drawing,
+    x: number,
+    y: number,
+    scale: number,
+    depth: number,
+    parent: SceneNode | null,
+  ): SceneNode {
+    const node: SceneNode = {
+      info: drawing.info,
+      rect: { x, y, w: drawing.width * scale, h: drawing.height * scale },
+      scale,
+      depth,
+      parent,
+      children: [],
+      drawing,
+      sheet: new Sheet(drawing),
+      gateCount: Math.max(0, drawing.info.gateEnd - drawing.info.gateStart),
+    };
+    this.nodeById.set(drawing.info.id, node);
+    for (const child of drawing.children) {
+      node.children.push(
+        this.makeScene(child.drawing, x + child.x * scale, y + child.y * scale, scale, depth + 1, node),
+      );
+    }
     return node;
   }
 
@@ -358,9 +266,9 @@ export class Schematic {
     if (width < 50 || height < 50) return;
     if (!this.hasCamera) {
       this.hasCamera = true;
-      this.fitRect(ROOT_RECT, this.width < 700 ? 8 : 30, false);
+      this.fitRect(this.root.rect, this.width < 700 ? 8 : 30, false);
     } else if (!this.userInteracted && this.focused === this.root) {
-      this.fitRect(ROOT_RECT, this.width < 700 ? 8 : 30, false);
+      this.fitRect(this.root.rect, this.width < 700 ? 8 : 30, false);
     }
     this.requestRender();
   }
@@ -377,6 +285,7 @@ export class Schematic {
 
     this.canvas.addEventListener('pointerdown', (event) => {
       this.userInteracted = true;
+      this.animating = false;
       this.canvas.setPointerCapture(event.pointerId);
       this.pointers.set(event.pointerId, this.pointerPosition(event));
       if (this.pointers.size === 2) {
@@ -413,6 +322,8 @@ export class Schematic {
         this.cy = worldBefore.y - (this.pinch.cy - this.height / 2) / this.zoom;
         this.cx += (this.pinch.cx - cx) / this.zoom;
         this.cy += (this.pinch.cy - cy) / this.zoom;
+        // Re-anchor, so the next event adds only its own movement.
+        this.pinch = { distance, cx, cy, zoom: this.zoom };
         this.requestRender();
         return;
       }
@@ -435,7 +346,7 @@ export class Schematic {
       if (this.pointers.size < 2) this.pinch = null;
       if (this.drag && this.drag.id === event.pointerId) {
         const p = this.pointerPosition(event);
-        if (!this.drag.moved) this.clickAt(p.x, p.y);
+        if (!this.drag.moved && event.type === 'pointerup') this.clickAt(p.x, p.y);
         this.drag = null;
       }
     };
@@ -475,6 +386,7 @@ export class Schematic {
   }
 
   private setZoomAnchored(z: number, sx: number, sy: number): void {
+    this.animating = false;
     const before = this.screenToWorld(sx, sy);
     this.zoom = this.clampZoom(z);
     this.cx = before.x - (sx - this.width / 2) / this.zoom;
@@ -538,154 +450,240 @@ export class Schematic {
       this.dirty = true;
       if (t >= 1) this.animating = false;
     }
-    if (this.running || this.animating || this.dirty) {
+    if (this.running || this.animating || this.dirty || this.bitmapsPending) {
       this.render();
       this.dirty = false;
     }
-    if (this.running || this.animating) this.raf = requestAnimationFrame(this.tick);
+    if (this.running || this.animating || this.bitmapsPending) this.raf = requestAnimationFrame(this.tick);
     else this.raf = 0;
   };
 
   private clickAt(sx: number, sy: number): void {
     const world = this.screenToWorld(sx, sy);
-    const node = this.nodeAt(world.x, world.y);
-    const bus = this.busAt(sx, sy);
-    if (bus) return;
-    if (!node) {
-      if (this.focused.parent) this.focusNode(this.focused.parent.info.id);
+    const chain = this.chainAt(world.x, world.y);
+    if (chain.length === 0) {
+      if (this.focused.parent) this.focusParent();
       else this.fitAll();
       return;
     }
-    if (node === this.focused && node.depth > 0) {
+    const at = chain.indexOf(this.focused);
+    const next = at >= 0 ? chain[at + 1] : chain[Math.min(this.focused.depth, chain.length - 1)];
+    if (next) {
+      this.focusNode(next.info.id);
+    } else {
       this.setZoomAnchored(this.zoom * 1.8, sx, sy);
       this.requestRender();
-      return;
     }
-    this.focusNode(node.info.id);
   }
 
-  private busAt(sx: number, sy: number): BusSegment | null {
-    for (const b of this.hoverBus) {
-      if (distanceToSegment(sx, sy, b.ax, b.ay, b.bx, b.by) < 7) return b;
+  /** Blocks under a point, outermost first. */
+  private chainAt(wx: number, wy: number): SceneNode[] {
+    if (!inside(this.root.rect, wx, wy)) return [];
+    const chain = [this.root];
+    for (;;) {
+      const next = chain[chain.length - 1]!.children.find((c) => inside(c.rect, wx, wy));
+      if (!next) return chain;
+      chain.push(next);
     }
-    return null;
-  }
-
-  private nodeAt(wx: number, wy: number): SceneNode | null {
-    const start = this.focused;
-    if (!inside(start.rect, wx, wy)) return null;
-    const walk = (node: SceneNode): SceneNode => {
-      const descend = node === this.focused || this.isExpanded(node);
-      if (!descend || node.children.length === 0) return node;
-      for (const child of node.children) {
-        if (inside(child.rect, wx, wy)) return walk(child);
-      }
-      return node;
-    };
-    return walk(start);
-  }
-
-  private isExpanded(node: SceneNode): boolean {
-    if (node.depth === 0) return false;
-    if (node.children.length > 0) {
-      if (node.depth === 1) return this.zoom >= 1.05;
-      if (node.depth === 2) return this.zoom >= 2.1;
-      return this.zoom >= 3.6;
-    }
-    if (this.hasGates(node)) return this.zoom >= 1.5;
-    return false;
-  }
-
-  private hasGates(node: SceneNode): boolean {
-    return node.info.gateEnd > node.info.gateStart;
-  }
-
-  private ensureGates(node: SceneNode): GatePlacement[] {
-    if (node.gates) return node.gates;
-    const net = this.cpu.netlist;
-    const start = node.info.gateStart;
-    const end = Math.min(node.info.gateEnd, net.gateCount);
-    const count = Math.max(0, end - start);
-    const r = node.rect;
-    if (count === 0) {
-      node.gates = [];
-      return node.gates;
-    }
-    const maxRows = Math.max(3, Math.min(14, Math.floor((r.h - 26) / 9)));
-    const byLevel = new Map<number, number[]>();
-    for (let g = start; g < end; g++) {
-      const level = Math.max(0, Math.min(24, net.levels[g] ?? 0));
-      const list = byLevel.get(level);
-      if (list) list.push(g);
-      else byLevel.set(level, [g]);
-    }
-    const levels = [...byLevel.keys()].sort((a, b) => a - b);
-    const chunks: number[][] = [];
-    for (const level of levels) {
-      const list = byLevel.get(level)!;
-      for (let i = 0; i < list.length; i += maxRows) chunks.push(list.slice(i, i + maxRows));
-    }
-    const cols = Math.max(1, chunks.length);
-    const colW = (r.w - 18) / cols;
-    const rowH = (r.h - 26) / maxRows;
-    const gw = Math.max(2.2, Math.min(colW * 0.66, 13));
-    const gh = Math.max(1.6, Math.min(rowH * 0.58, 8.5));
-    const placements: GatePlacement[] = [];
-    chunks.forEach((chunk, col) => {
-      chunk.forEach((gate, row) => {
-        const x = r.x + 9 + col * colW + (colW - gw) / 2;
-        const y = r.y + 20 + row * rowH + (rowH - gh) / 2;
-        placements.push({
-          gate,
-          rect: { x, y, w: gw, h: gh },
-          inA: { x, y: y + gh * 0.3 },
-          inB: { x, y: y + gh * 0.7 },
-          out: { x: x + gw, y: y + gh / 2 },
-        });
-      });
-    });
-    node.gates = placements;
-    return placements;
-  }
-
-  private gateMap(node: SceneNode): Map<number, GatePlacement> {
-    const map = new Map<number, GatePlacement>();
-    for (const p of this.ensureGates(node)) map.set(p.gate, p);
-    return map;
   }
 
   private render(): void {
+    const start = performance.now();
     const ctx = this.ctx;
-    const p = this.palette;
+    this.budgetEnd = start + BITMAP_BUDGET_MS;
+    this.bitmapsPending = false;
+    this.labels = [];
     ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
-    ctx.fillStyle = p.paper;
+    ctx.fillStyle = this.palette.paper;
     ctx.fillRect(0, 0, this.width, this.height);
     this.drawGrid();
+    this.drawNode(this.root);
+    ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+    this.drawLabels();
+    this.drawHighlight();
+    this.frameMs = this.frameMs * 0.9 + (performance.now() - start) * 0.1;
+    this.canvas.dataset.frameMs = this.frameMs.toFixed(2);
+  }
 
-    ctx.save();
-    ctx.setTransform(
-      this.dpr * this.zoom,
-      0,
-      0,
-      this.dpr * this.zoom,
-      this.dpr * (this.width / 2 - this.cx * this.zoom),
-      this.dpr * (this.height / 2 - this.cy * this.zoom),
-    );
-    this.hoverBus = [];
-    this.hoverGates = [];
-    this.hoverWires = [];
-    this.hoverNode = [];
-
-    if (this.focused === this.root) {
-      this.drawContainer(this.root, true);
-      for (const child of this.root.children) this.drawNode(child);
-      if (this.zoom >= 0.28 && this.zoom < 1.35) this.drawTopBuses();
-    } else {
-      this.drawNode(this.focused);
+  private drawNode(node: SceneNode): void {
+    if (!this.rectVisible(node.rect, 10)) return;
+    const ctx = this.ctx;
+    const p = this.palette;
+    const u = node.scale * this.zoom;
+    const w = node.rect.w * this.zoom;
+    const h = node.rect.h * this.zoom;
+    const o = this.worldToScreen(node.rect.x, node.rect.y);
+    ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+    if (node.depth > 0) {
+      ctx.fillStyle = node.depth % 2 === 1 ? p.panelStrong : p.panel;
+      ctx.fillRect(o.x, o.y, w, h);
+      ctx.strokeStyle = node.depth === 1 ? p.ink2 : p.line;
+      ctx.lineWidth = 1;
+      ctx.strokeRect(o.x, o.y, w, h);
     }
-    ctx.restore();
+    if (w < 5) return;
+    ctx.setTransform(this.dpr * u, 0, 0, this.dpr * u, this.dpr * o.x, this.dpr * o.y);
+    if (node.info.kind === 'memory') this.drawMemory(node, u);
+    const leaf = node.children.length === 0 && node.drawing.gates.length > 0;
+    node.sheet.update(this.cpu, this.overlay);
+    if (leaf && (u < 0.55 || Math.max(w, h) < 360)) {
+      const key = this.paletteKey;
+      if (node.sheet.needsBitmap(u, this.dpr, key)) {
+        if (performance.now() < this.budgetEnd) {
+          node.sheet.renderBitmap(p, u, this.dpr, key);
+        } else this.bitmapsPending = true;
+      }
+      node.sheet.drawBitmap(ctx);
+    } else {
+      node.sheet.paint(ctx, p, u);
+      node.sheet.texts(ctx, p, u, leaf ? 8 : Math.min(22, Math.max(12, node.drawing.header * 0.35)));
+    }
+    for (const child of node.children) this.drawNode(child);
+    if (node.depth > 0 && w > 34) this.labels.push({ node, px: w });
+  }
 
-    this.drawScale();
+  /** Block titles keep a readable size and are drawn over the artwork. */
+  private drawLabels(): void {
+    const ctx = this.ctx;
+    const p = this.palette;
+    ctx.textBaseline = 'middle';
+    for (const { node, px } of this.labels) {
+      const header = node.drawing.header * node.scale * this.zoom;
+      const title = node.info.label.toUpperCase();
+      const roomy = node.depth === 1 || header >= 8;
+      if (!roomy || px < title.length * 4.2) continue;
+      const limit = node.depth === 1 ? 14 : 11;
+      const fs = Math.max(6.5, Math.min(limit, Math.max(header * 0.5, node.depth === 1 ? 10 : 0), (px * 0.86) / (title.length * 0.62)));
+      const o = this.worldToScreen(node.rect.x, node.rect.y);
+      const y = o.y + Math.max(fs * 0.9, Math.min(header * 0.5, 16));
+      ctx.font = `600 ${fs}px ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace`;
+      const tw = ctx.measureText(title).width;
+      ctx.fillStyle = node.depth % 2 === 1 ? p.panelStrong : p.panel;
+      ctx.globalAlpha = 0.86;
+      ctx.fillRect(o.x + 2, y - fs * 0.72, tw + 8, fs * 1.44);
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = node.depth === 1 ? p.ink : p.ink2;
+      ctx.textAlign = 'left';
+      ctx.fillText(title, o.x + 6, y);
+      const count = node.gateCount > 0 ? `${node.gateCount.toLocaleString()} NAND` : '256 B';
+      ctx.font = `${fs * 0.82}px ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace`;
+      if (px > tw + count.length * fs * 0.6 + 34) {
+        ctx.fillStyle = p.ink2;
+        ctx.textAlign = 'right';
+        ctx.fillText(count, o.x + px - 6, y);
+      }
+    }
+  }
+
+  private drawHighlight(): void {
+    if (!this.highlighted) return;
+    const { node, gate } = this.highlighted;
+    const item = node.drawing.gates.find((g) => g.gate === gate);
+    if (!item) return;
+    const at = this.worldToScreen(
+      node.rect.x + (item.x + 24) * node.scale,
+      node.rect.y + (item.y + 12) * node.scale,
+    );
+    const r = 30 * node.scale * this.zoom;
+    const ctx = this.ctx;
+    ctx.strokeStyle = this.palette.high;
+    ctx.lineWidth = 1.7;
+    ctx.beginPath();
+    ctx.arc(at.x, at.y, r, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.font = '600 11px ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = this.palette.high;
+    ctx.fillText(`NAND #${gate}`, at.x, at.y - r - 10);
+  }
+
+  private drawMemory(node: SceneNode, u: number): void {
+    const ctx = this.ctx;
+    const p = this.palette;
+    const { width } = node.drawing;
+    const ram = this.cpu.memory.ram;
+    const px = 1 / u;
+    const side = width - 480;
+    const left = 240;
+    const cell = side / 16;
+    const gridLines = (top: number): void => {
+      ctx.strokeStyle = p.line;
+      ctx.lineWidth = 0.6 * px;
+      ctx.beginPath();
+      for (let i = 0; i <= 16; i++) {
+        ctx.moveTo(left + i * cell, top);
+        ctx.lineTo(left + i * cell, top + side);
+        ctx.moveTo(left, top + i * cell);
+        ctx.lineTo(left + side, top + i * cell);
+      }
+      ctx.stroke();
+    };
+    const screenTop = 300;
+    const heatTop = screenTop + side + 240;
+    ctx.fillStyle = p.paper;
+    ctx.fillRect(left, screenTop, side, side);
+    ctx.fillRect(left, heatTop, side, side);
+    ctx.fillStyle = p.high;
+    for (let y = 0; y < 16; y++) {
+      for (let x = 0; x < 16; x++) {
+        const byte = ram[0x80 + y * 2 + (x >> 3)] ?? 0;
+        if ((byte >> (x & 7)) & 1) ctx.fillRect(left + x * cell, screenTop + y * cell, cell, cell);
+      }
+    }
+    gridLines(screenTop);
+    const hex = cell * u > 13;
+    if (hex) {
+      ctx.font = `${cell * 0.5}px ui-monospace, Menlo, Consolas, monospace`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+    }
+    for (let addr = 0; addr < 256; addr++) {
+      const value = ram[addr] ?? 0;
+      const x = left + (addr & 15) * cell;
+      const y = heatTop + (addr >> 4) * cell;
+      if (value !== 0) {
+        ctx.globalAlpha = 0.1 + (value / 255) * 0.5;
+        ctx.fillStyle = p.high;
+        ctx.fillRect(x, y, cell, cell);
+        ctx.globalAlpha = 1;
+      }
+      if (hex) {
+        ctx.fillStyle = value === 0 ? p.line : p.ink;
+        ctx.fillText(value.toString(16).toUpperCase().padStart(2, '0'), x + cell / 2, y + cell / 2);
+      }
+    }
+    gridLines(heatTop);
+    const mark = (wires: readonly number[], color: string, inset: number): void => {
+      const a = this.busValue(wires);
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 2 * px;
+      ctx.strokeRect(
+        left + (a & 15) * cell + inset * px,
+        heatTop + (a >> 4) * cell + inset * px,
+        cell - inset * 2 * px,
+        cell - inset * 2 * px,
+      );
+    };
+    mark(this.cpu.wires.sp, p.path, 1);
+    mark(this.cpu.wires.memAddr, p.ink, 0);
+    if (side * u > 130) {
+      ctx.font = `${10 * px}px ui-monospace, Menlo, Consolas, monospace`;
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'alphabetic';
+      ctx.fillStyle = p.ink2;
+      ctx.fillText('16 x 16 display', left, screenTop - 4 * px);
+      ctx.fillText('RAM: address (black), SP (blue)', left, heatTop - 4 * px);
+    }
+  }
+
+  private busValue(wires: readonly number[]): number {
+    const values = this.overlay?.values ?? this.cpu.netlist.values;
+    let out = 0;
+    wires.forEach((w, i) => {
+      if (values[w]) out |= 1 << i;
+    });
+    return out;
   }
 
   private drawGrid(): void {
@@ -721,680 +719,50 @@ export class Schematic {
     ctx.restore();
   }
 
-  private drawNode(node: SceneNode): void {
-    if (!this.rectVisible(node.rect, 40)) return;
-    const expanded = this.isExpanded(node);
-    if (expanded && node.children.length > 0) {
-      this.drawContainer(node, false);
-      for (const child of node.children) this.drawNode(child);
-      return;
-    }
-    if (this.hasGates(node) && this.zoom >= 1.5) {
-      this.drawContainer(node, false);
-      this.drawGates(node);
-      return;
-    }
-    if (node.info.kind === 'memory' && this.zoom >= 1.5) {
-      this.drawContainer(node, false);
-      this.drawMemory(node);
-      return;
-    }
-    this.drawSummary(node);
-  }
-
   private rectVisible(r: Rect, margin: number): boolean {
     const a = this.worldToScreen(r.x, r.y);
     const b = this.worldToScreen(r.x + r.w, r.y + r.h);
     return b.x >= -margin && b.y >= -margin && a.x <= this.width + margin && a.y <= this.height + margin;
   }
 
-  private gateCount(node: SceneNode): number {
-    if (node.info.id === 'cpu') return this.cpu.netlist.gateCount;
-    if (node.info.id === 'memory') return 0;
-    if (node.info.id === 'control') {
-      const pick = (id: string): number => {
-        const child = node.children.find((c) => c.info.id === id);
-        return child ? Math.max(0, child.info.gateEnd - child.info.gateStart) : 0;
-      };
-      return pick('decoder') + pick('alu-control') + pick('flags');
-    }
-    if (
-      node.info.id === 'regfile' ||
-      node.info.id === 'alu' ||
-      node.info.id === 'pc' ||
-      node.info.id === 'buses'
-    ) {
-      return Math.max(0, node.info.gateEnd - node.info.gateStart);
-    }
-    if (node.children.length > 0) {
-      return node.children.reduce((sum, child) => sum + this.gateCount(child), 0);
-    }
-    return Math.max(0, node.info.gateEnd - node.info.gateStart);
-  }
-
-  private drawContainer(node: SceneNode, isRoot: boolean): void {
-    const p = this.palette;
-    const ctx = this.ctx;
-    const r = node.rect;
-    const lw = 1 / this.zoom;
-    ctx.save();
-    ctx.fillStyle = isRoot ? 'rgba(255,255,255,0)' : p.panel;
-    ctx.strokeStyle = p.line;
-    ctx.lineWidth = lw;
-    if (isRoot) {
-      ctx.setLineDash([6 / this.zoom, 5 / this.zoom]);
-      ctx.strokeRect(r.x, r.y, r.w, r.h);
-      ctx.setLineDash([]);
-    } else {
-      ctx.fillRect(r.x, r.y, r.w, r.h);
-      ctx.strokeRect(r.x, r.y, r.w, r.h);
-    }
-    if (!isRoot) {
-      const label = node.info.label;
-      this.text(label.toUpperCase(), r.x + 8, r.y + 14, 9, p.ink2, 'left');
-      const count = this.gateCount(node);
-      if (count > 0) {
-        this.text(`${count.toLocaleString()} NAND`, r.x + r.w - 8, r.y + 14, 8, p.ink2, 'right');
-      }
-      this.hoverNode.push({ rect: r, text: `${label} — ${count} gates` });
-    }
-    ctx.restore();
-  }
-
-  private shortLabel(node: SceneNode): string {
-    switch (node.info.id) {
-      case 'control':
-        return 'CONTROL';
-      case 'regfile':
-        return 'REGISTERS';
-      case 'alu':
-        return 'ALU';
-      case 'pc':
-        return 'PC';
-      case 'buses':
-        return 'BUSES';
-      case 'memory':
-        return 'MEMORY';
-      case 'cpu':
-        return 'CPU';
-      default:
-        return node.info.label.split(/[ ,]/)[0]!.toUpperCase();
-    }
-  }
-
-  private drawMiniCircuit(child: SceneNode, rect: Rect): void {
-    const net = this.cpu.netlist;
-    const placements = this.ensureGates(child);
-    if (placements.length === 0) return;
-    const start = child.info.gateStart;
-    const end = Math.min(child.info.gateEnd, net.gateCount);
-    const map = new Map<number, GatePlacement>();
-    for (const p of placements) map.set(p.gate, p);
-    const sx = (x: number): number => rect.x + ((x - child.rect.x) / Math.max(1, child.rect.w)) * rect.w;
-    const sy = (y: number): number => rect.y + ((y - child.rect.y) / Math.max(1, child.rect.h)) * rect.h;
-    const sw = (w: number): number => (w / Math.max(1, child.rect.w)) * rect.w;
-    const sh = (h: number): number => (h / Math.max(1, child.rect.h)) * rect.h;
-    const highWires = new Path2D();
-    const lowWires = new Path2D();
-    for (const p of placements) {
-      const a = net.gateA(p.gate);
-      const b = net.gateB(p.gate);
-      for (const input of [
-        { wire: a, point: p.inA },
-        { wire: b, point: p.inB },
-      ]) {
-        const driver = net.driver[input.wire] ?? -1;
-        if (driver < start || driver >= end) continue;
-        const from = map.get(driver);
-        if (!from) continue;
-        const path = net.read(input.wire) ? highWires : lowWires;
-        path.moveTo(sx(from.out.x), sy(from.out.y));
-        path.lineTo(sx(input.point.x), sy(input.point.y));
-      }
-    }
-    const highGates = new Path2D();
-    const lowGates = new Path2D();
-    for (const p of placements) {
-      const x = sx(p.rect.x);
-      const y = sy(p.rect.y);
-      const w = Math.max(0.55 / this.zoom, sw(p.rect.w));
-      const h = Math.max(0.55 / this.zoom, sh(p.rect.h));
-      const path = net.read(net.gateOut(p.gate)) ? highGates : lowGates;
-      path.moveTo(x, y);
-      path.lineTo(x + w * 0.55, y);
-      path.quadraticCurveTo(x + w * 1.45, y + h / 2, x + w * 0.55, y + h);
-      path.lineTo(x, y + h);
-      path.closePath();
-    }
-    const ctx = this.ctx;
-    const p = this.palette;
-    ctx.save();
-    ctx.lineWidth = 0.55 / this.zoom;
-    ctx.strokeStyle = p.high;
-    ctx.globalAlpha = 0.62;
-    ctx.stroke(highWires);
-    ctx.strokeStyle = p.low;
-    ctx.globalAlpha = 0.3;
-    ctx.stroke(lowWires);
-    ctx.fillStyle = p.high;
-    ctx.globalAlpha = 0.9;
-    ctx.fill(highGates);
-    ctx.fillStyle = p.ink2;
-    ctx.globalAlpha = 0.42;
-    ctx.fill(lowGates);
-    ctx.restore();
-  }
-
-  private drawSummary(node: SceneNode): void {
-    const p = this.palette;
-    const ctx = this.ctx;
-    const r = node.rect;
-    const lw = 1 / this.zoom;
-    const count = this.gateCount(node);
-    const screenW = r.w * this.zoom;
-    ctx.save();
-    ctx.fillStyle = p.panelStrong;
-    ctx.strokeStyle = p.ink2;
-    ctx.lineWidth = lw;
-    ctx.fillRect(r.x, r.y, r.w, r.h);
-    ctx.strokeRect(r.x, r.y, r.w, r.h);
-    const compact = screenW < 140;
-    const label = compact ? this.shortLabel(node) : node.info.label;
-    const fs = Math.min(12, Math.max(5.5, screenW * 0.075));
-    const subFs = Math.min(8.5, Math.max(5, screenW * 0.038));
-    const labelY = r.y + (4 + fs * 0.55) / this.zoom;
-    const subY = r.y + (4 + fs + subFs * 0.6 + 3) / this.zoom;
-    this.text(label.toUpperCase(), r.x + 8, labelY, fs, p.ink, 'left');
-    if (!compact) {
-      const sub = node.info.kind === 'memory' ? '256 B RAM  ·  16×16' : `${count.toLocaleString()} NAND gates`;
-      this.text(sub, r.x + 8, subY, subFs, p.ink2, 'left');
-    }
-    const headerPx = 4 + fs + (compact ? 0 : subFs + 3) + 8;
-    const content = {
-      x: r.x + 8,
-      y: r.y + headerPx / this.zoom,
-      w: Math.max(1, r.w - 16),
-      h: Math.max(1, r.h - headerPx / this.zoom - 8),
-    };
-    if (node.children.length > 0) {
-      let minX = Infinity;
-      let minY = Infinity;
-      let maxX = -Infinity;
-      let maxY = -Infinity;
-      for (const child of node.children) {
-        minX = Math.min(minX, child.rect.x);
-        minY = Math.min(minY, child.rect.y);
-        maxX = Math.max(maxX, child.rect.x + child.rect.w);
-        maxY = Math.max(maxY, child.rect.y + child.rect.h);
-      }
-      const bw = Math.max(1, maxX - minX);
-      const bh = Math.max(1, maxY - minY);
-      for (const child of node.children) {
-        const cx = content.x + ((child.rect.x - minX) / bw) * content.w;
-        const cy = content.y + ((child.rect.y - minY) / bh) * content.h;
-        const cw = (child.rect.w / bw) * content.w;
-        const ch = (child.rect.h / bh) * content.h;
-        ctx.save();
-        ctx.globalAlpha = 0.55;
-        ctx.fillStyle = p.panel;
-        ctx.strokeStyle = p.line;
-        ctx.lineWidth = 0.7 / this.zoom;
-        ctx.fillRect(cx, cy, cw, ch);
-        ctx.strokeRect(cx, cy, cw, ch);
-        ctx.restore();
-        const showLabel = cw * this.zoom > 40;
-        const labelPx = showLabel ? 12 : 3;
-        const inner = {
-          x: cx + 2 / this.zoom,
-          y: cy + labelPx / this.zoom,
-          w: Math.max(1, cw - 4 / this.zoom),
-          h: Math.max(1, ch - (labelPx + 3) / this.zoom),
-        };
-        const childCount = Math.max(0, child.info.gateEnd - child.info.gateStart);
-        if (childCount > 0 && inner.w * this.zoom > 10 && inner.h * this.zoom > 8) {
-          this.drawMiniCircuit(child, inner);
-        }
-        if (showLabel) {
-          ctx.save();
-          ctx.fillStyle = p.panel;
-          ctx.fillRect(cx + 2 / this.zoom, cy + 2 / this.zoom, Math.min(cw - 4 / this.zoom, (child.info.label.length * 4.1) / this.zoom), 10 / this.zoom);
-          ctx.restore();
-          this.text(child.info.label.toUpperCase(), cx + 4, cy + 7 / this.zoom, 6.2, p.ink2, 'left');
-        }
-      }
-    } else if (node.info.id === 'memory') {
-      const size = Math.max(4, Math.min(content.h, content.w * 0.44));
-      const displayX = content.x + content.w - size;
-      const displayY = content.y;
-      const heatX = content.x;
-      const heatY = content.y;
-      const cell = size / 16;
-      ctx.save();
-      for (let y = 0; y < 16; y++) {
-        for (let x = 0; x < 16; x++) {
-          const byte = this.cpu.memory.ram[0x80 + y * 2 + (x >> 3)] ?? 0;
-          if ((byte >> (x & 7)) & 1) {
-            ctx.fillStyle = p.high;
-            ctx.fillRect(displayX + x * cell, displayY + y * cell, cell, cell);
-          }
-        }
-      }
-      for (let addr = 0; addr < 256; addr++) {
-        const value = this.cpu.memory.ram[addr] ?? 0;
-        if (value === 0) continue;
-        const x = addr & 15;
-        const y = addr >> 4;
-        ctx.fillStyle = p.high;
-        ctx.globalAlpha = 0.08 + (value / 255) * 0.55;
-        ctx.fillRect(heatX + x * cell, heatY + y * cell, cell, cell);
-      }
-      ctx.globalAlpha = 0.6;
-      ctx.strokeStyle = p.line;
-      ctx.lineWidth = 0.5 / this.zoom;
-      ctx.beginPath();
-      for (let i = 0; i <= 16; i++) {
-        ctx.moveTo(displayX + i * cell, displayY);
-        ctx.lineTo(displayX + i * cell, displayY + size);
-        ctx.moveTo(displayX, displayY + i * cell);
-        ctx.lineTo(displayX + size, displayY + i * cell);
-        ctx.moveTo(heatX + i * cell, heatY);
-        ctx.lineTo(heatX + i * cell, heatY + size);
-        ctx.moveTo(heatX, heatY + i * cell);
-        ctx.lineTo(heatX + size, heatY + i * cell);
-      }
-      ctx.stroke();
-      ctx.globalAlpha = 1;
-      let address = 0;
-      for (let i = 0; i < 8; i++) {
-        if (this.cpu.netlist.read(this.cpu.wires.memAddr[i]!)) address |= 1 << i;
-      }
-      const ax = heatX + (address & 15) * cell;
-      const ay = heatY + (address >> 4) * cell;
-      ctx.strokeStyle = p.ink;
-      ctx.lineWidth = 1.6 / this.zoom;
-      ctx.strokeRect(ax - 0.5 / this.zoom, ay - 0.5 / this.zoom, cell + 1 / this.zoom, cell + 1 / this.zoom);
-      const gap = displayX - (heatX + size);
-      if (gap * this.zoom > 30) {
-        this.text(
-          `addr ${address.toString(16).toUpperCase().padStart(2, '0')}`,
-          heatX + size + gap / 2,
-          heatY + size / 2,
-          7,
-          p.ink2,
-          'center',
-        );
-      }
-      ctx.restore();
-    } else if (node.info.id === 'buses') {
-      const addressBus = this.cpu.buses.find((b) => b.id === 'addr-bus');
-      const dataBus = this.cpu.buses.find((b) => b.id === 'data-bus');
-      const groups: Array<{ bus: WireBus | undefined; prefix: string; top: number; height: number }> = [
-        { bus: addressBus, prefix: 'A', top: content.y, height: content.h / 2 - 2 / this.zoom },
-        { bus: dataBus, prefix: 'D', top: content.y + content.h / 2 + 2 / this.zoom, height: content.h / 2 - 2 / this.zoom },
-      ];
-      for (const group of groups) {
-        if (!group.bus) continue;
-        const lanes = group.bus.wires.length;
-        for (let i = 0; i < lanes; i++) {
-          const value = this.cpu.netlist.read(group.bus.wires[i]!);
-          const y = group.top + ((i + 0.5) / lanes) * group.height;
-          if ((group.height / lanes) * this.zoom >= 6) {
-            this.text(`${group.prefix}${i}`, content.x + 3, y, 5.8, p.ink2, 'left');
-          }
-          ctx.save();
-          ctx.strokeStyle = value ? p.high : p.low;
-          ctx.globalAlpha = value ? 0.9 : 0.35;
-          ctx.lineWidth = (value ? 1.2 : 0.7) / this.zoom;
-          ctx.beginPath();
-          ctx.moveTo(content.x + 17 / this.zoom, y);
-          ctx.lineTo(content.x + content.w - 8, y);
-          ctx.stroke();
-          ctx.restore();
-        }
-      }
-    }
-    const pins = 6;
-    ctx.strokeStyle = p.line;
-    ctx.beginPath();
-    for (let i = 0; i < pins; i++) {
-      const yy = r.y + r.h * (i + 1) / (pins + 1);
-      ctx.moveTo(r.x, yy);
-      ctx.lineTo(r.x - 5, yy);
-      ctx.moveTo(r.x + r.w, yy);
-      ctx.lineTo(r.x + r.w + 5, yy);
-    }
-    ctx.stroke();
-    this.hoverNode.push({ rect: r, text: `${label} — ${count} gates` });
-    ctx.restore();
-  }
-
-  private drawGates(node: SceneNode): void {
-    const ctx = this.ctx;
-    const net = this.cpu.netlist;
-    const placements = this.ensureGates(node);
-    const map = this.gateMap(node);
-    const start = node.info.gateStart;
-    const end = Math.min(node.info.gateEnd, net.gateCount);
-    const lw = 1 / this.zoom;
-
-    for (const place of placements) {
-      const g = place.gate;
-      const a = net.gateA(g);
-      const b = net.gateB(g);
-      this.drawGateInput(map, place.inA, a, net.driver[a] ?? -1, start, end);
-      this.drawGateInput(map, place.inB, b, net.driver[b] ?? -1, start, end);
-    }
-
-    for (const place of placements) {
-      const g = place.gate;
-      const a = net.gateA(g);
-      const b = net.gateB(g);
-      const out = net.gateOut(g);
-      const av = net.read(a);
-      const bv = net.read(b);
-      const ov = net.read(out);
-      const x = place.rect.x;
-      const y = place.rect.y;
-      const w = place.rect.w;
-      const h = place.rect.h;
-      ctx.save();
-      ctx.beginPath();
-      ctx.moveTo(x, y);
-      ctx.lineTo(x + w * 0.54, y);
-      ctx.quadraticCurveTo(x + w * 1.46, y + h / 2, x + w * 0.54, y + h);
-      ctx.lineTo(x, y + h);
-      ctx.closePath();
-      ctx.fillStyle = this.palette.gateFill;
-      ctx.fill();
-      ctx.strokeStyle = this.palette.ink;
-      ctx.lineWidth = lw * 0.9;
-      ctx.stroke();
-      const br = Math.max(h * 0.14, 0.35);
-      ctx.beginPath();
-      ctx.arc(x + w + br, y + h / 2, br, 0, Math.PI * 2);
-      ctx.fillStyle = this.palette.gateFill;
-      ctx.fill();
-      ctx.strokeStyle = this.palette.ink;
-      ctx.stroke();
-      const color = ov ? this.palette.high : this.palette.low;
-      ctx.strokeStyle = color;
-      ctx.lineWidth = ov ? lw * 1.2 : lw * 0.7;
-      ctx.beginPath();
-      ctx.moveTo(x + w + br * 2, y + h / 2);
-      ctx.lineTo(x + w + br * 2 + 2, y + h / 2);
-      ctx.stroke();
-      ctx.restore();
-      if (this.zoom > 7) {
-        this.text(`#${g}`, x + w / 2, y - 1.5, 5.5, this.palette.ink2, 'center');
-      }
-      if (this.highlighted && this.highlighted.nodeId === node.info.id && this.highlighted.gate === g) {
-        ctx.save();
-        ctx.strokeStyle = this.palette.high;
-        ctx.lineWidth = 1.7 / this.zoom;
-        ctx.beginPath();
-        ctx.arc(x + w / 2, y + h / 2, Math.max(w, h) * 1.05 + 2.5 / this.zoom, 0, Math.PI * 2);
-        ctx.stroke();
-        ctx.restore();
-        this.text('NAND', x + w / 2, y - 7 / this.zoom, 8, this.palette.high, 'center');
-      }
-      const sr = this.worldToScreen(place.rect.x, place.rect.y);
-      const er = this.worldToScreen(place.rect.x + place.rect.w, place.rect.y + place.rect.h);
-      this.hoverGates.push({
-        rect: { x: sr.x, y: sr.y, w: er.x - sr.x, h: er.y - sr.y },
-        text: `NAND #${g}  out ${ov}  inputs ${av},${bv}`,
-      });
-    }
-  }
-
-  private drawGateInput(
-    map: Map<number, GatePlacement>,
-    input: { x: number; y: number },
-    wire: number,
-    driver: number,
-    start: number,
-    end: number,
-  ): void {
-    const ctx = this.ctx;
-    const net = this.cpu.netlist;
-    const value = net.read(wire);
-    const color = value ? this.palette.high : this.palette.low;
-    const lw = value ? 1.25 / this.zoom : 0.7 / this.zoom;
-    ctx.save();
-    ctx.strokeStyle = color;
-    ctx.lineWidth = lw;
-    ctx.beginPath();
-    if (driver >= start && driver < end && map.has(driver)) {
-      const from = map.get(driver)!.out;
-      const midX = (from.x + input.x) / 2;
-      ctx.moveTo(from.x, from.y);
-      ctx.lineTo(midX, from.y);
-      ctx.lineTo(midX, input.y);
-      ctx.lineTo(input.x, input.y);
-      const a = this.worldToScreen(from.x, from.y);
-      const b = this.worldToScreen(input.x, input.y);
-      this.hoverWires.push({ ax: a.x, ay: a.y, bx: b.x, by: b.y, text: `wire ${wire} = ${value}` });
-    } else {
-      ctx.moveTo(input.x - 6, input.y);
-      ctx.lineTo(input.x, input.y);
-    }
-    ctx.stroke();
-    ctx.restore();
-  }
-
-  private drawMemory(node: SceneNode): void {
-    const ctx = this.ctx;
-    const p = this.palette;
-    const r = node.rect;
-    const ram = this.cpu.memory.ram;
-    ctx.save();
-    const cols = 16;
-    const rows = 16;
-    const pad = 10;
-    const cw = (r.w - pad * 2) / cols;
-    const ch = (r.h - 40) / rows;
-    const fs = 8;
-    for (let y = 0; y < rows; y++) {
-      this.text(y.toString(16).toUpperCase().padStart(2, '0'), r.x + pad - 2, r.y + 28 + y * ch + ch / 2 + fs * 0.35, fs * 0.8, p.ink2, 'right');
-      for (let x = 0; x < cols; x++) {
-        const addr = y * cols + x;
-        const v = ram[addr] ?? 0;
-        const cellX = r.x + pad + x * cw;
-        const cellY = r.y + 24 + y * ch;
-        ctx.strokeStyle = v === 0 ? p.line : p.ink2;
-        ctx.lineWidth = (v === 0 ? 0.4 : 0.8) / this.zoom;
-        ctx.strokeRect(cellX, cellY, cw, ch);
-        if (v !== 0) {
-          this.text(v.toString(16).toUpperCase().padStart(2, '0'), cellX + cw / 2, cellY + ch / 2 + fs * 0.35, fs, p.high, 'center');
-        }
-      }
-    }
-    ctx.restore();
-  }
-
-  private drawTopBuses(): void {
-    const net = this.cpu.netlist;
-    const byId = new Map<string, WireBus>();
-    for (const b of this.cpu.buses) byId.set(b.id, b);
-    const routes: Array<{
-      id: string;
-      points: Array<[number, number]>;
-      label: string;
-      labelAt: [number, number];
-      short?: boolean;
-    }> = [
-      { id: 'rd-bus', points: [[700, 340], [700, 380]], label: 'rd', labelAt: [700, 360] },
-      { id: 'rs-bus', points: [[1000, 340], [1000, 380]], label: 'rs', labelAt: [1000, 360] },
-      { id: 'alu-bus', points: [[850, 380], [850, 340]], label: 'result', labelAt: [850, 360] },
-      { id: 'addr-bus', points: [[560, 850], [600, 850]], label: 'addr', labelAt: [580, 850], short: true },
-      { id: 'data-bus', points: [[600, 920], [560, 920]], label: 'data', labelAt: [580, 920], short: true },
-      {
-        id: 'pc-bus',
-        points: [[560, 540], [580, 540], [580, 800], [600, 800]],
-        label: 'pc',
-        labelAt: [580, 680],
-        short: true,
-      },
-      {
-        id: 'flag-bus',
-        points: [[600, 450], [580, 450], [580, 360], [300, 360], [300, 340]],
-        label: 'flags',
-        labelAt: [430, 360],
-      },
-    ];
-    for (const route of routes) {
-      const bus = byId.get(route.id);
-      if (!bus) continue;
-      this.drawBus(bus, route.points, route.label, net, route.labelAt, route.short);
-    }
-  }
-
-  private drawBus(
-    bus: WireBus,
-    points: Array<[number, number]>,
-    label: string,
-    net: GateCpu['netlist'],
-    labelAt: [number, number],
-    short = false,
-  ): void {
-    const ctx = this.ctx;
-    const p = this.palette;
-    const n = bus.wires.length;
-    const gap = 1.9 / this.zoom;
-    const span = (n - 1) * gap;
-    let hex = 0;
-    for (let i = 0; i < n; i++) if (net.read(bus.wires[i]!)) hex |= 1 << i;
-    for (let i = 0; i < n; i++) {
-      const value = net.read(bus.wires[i]!);
-      const offset = -span / 2 + i * gap;
-      ctx.beginPath();
-      for (let s = 0; s < points.length - 1; s++) {
-        const a = points[s]!;
-        const b = points[s + 1]!;
-        const dx = b[0] - a[0];
-        const dy = b[1] - a[1];
-        const len = Math.hypot(dx, dy) || 1;
-        const nx = -dy / len;
-        const ny = dx / len;
-        ctx.moveTo(a[0] + nx * offset, a[1] + ny * offset);
-        ctx.lineTo(b[0] + nx * offset, b[1] + ny * offset);
-      }
-      ctx.strokeStyle = value ? p.high : p.low;
-      ctx.globalAlpha = value ? 0.95 : 0.38;
-      ctx.lineWidth = (value ? 1.15 : 0.7) / this.zoom;
-      ctx.stroke();
-      ctx.globalAlpha = 1;
-    }
-    if (this.zoom >= 0.3 && this.width >= 700) {
-      const valueText = n > 8 ? hex.toString(16).toUpperCase().padStart(4, '0') : hex.toString(16).toUpperCase().padStart(2, '0');
-      const text = short ? label : `${label} ${valueText}`;
-      const fs = 7.2 / this.zoom;
-      ctx.save();
-      ctx.font = `${fs}px ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace`;
-      const tw = ctx.measureText(text).width;
-      ctx.fillStyle = p.paper;
-      ctx.globalAlpha = 0.92;
-      ctx.fillRect(labelAt[0] - tw / 2 - 2 / this.zoom, labelAt[1] - fs * 1.1, tw + 4 / this.zoom, fs * 1.9);
-      ctx.globalAlpha = 1;
-      ctx.fillStyle = p.ink2;
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(text, labelAt[0], labelAt[1] - fs * 0.15);
-      ctx.restore();
-    }
-    for (let s = 0; s < points.length - 1; s++) {
-      const a = this.worldToScreen(points[s]![0], points[s]![1]);
-      const b = this.worldToScreen(points[s + 1]![0], points[s + 1]![1]);
-      this.hoverBus.push({ ax: a.x, ay: a.y, bx: b.x, by: b.y, bus });
-    }
-  }
-
-  private text(
-    text: string,
-    x: number,
-    y: number,
-    size: number,
-    color: string,
-    align: CanvasTextAlign,
-  ): void {
-    const ctx = this.ctx;
-    const fs = size / this.zoom;
-    ctx.save();
-    ctx.font = `${fs}px ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace`;
-    ctx.fillStyle = color;
-    ctx.textAlign = align;
-    ctx.textBaseline = 'middle';
-    ctx.fillText(text, x, y);
-    ctx.restore();
-  }
-
-  private drawScale(): void {
-    const ctx = this.ctx;
-    const p = this.palette;
-    const worldUnits = 100;
-    let screen = worldUnits * this.zoom;
-    let units = worldUnits;
-    while (screen < 55) {
-      units *= 2;
-      screen = units * this.zoom;
-    }
-    while (screen > 140) {
-      units /= 2;
-      screen = units * this.zoom;
-    }
-    const x = 18;
-    const y = this.height - 22;
-    ctx.save();
-    ctx.strokeStyle = p.ink2;
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.moveTo(x, y);
-    ctx.lineTo(x + screen, y);
-    ctx.moveTo(x, y - 4);
-    ctx.lineTo(x, y + 4);
-    ctx.moveTo(x + screen, y - 4);
-    ctx.lineTo(x + screen, y + 4);
-    ctx.stroke();
-    ctx.fillStyle = p.ink2;
-    ctx.font = '9px ui-monospace, Menlo, Consolas, monospace';
-    ctx.textAlign = 'left';
-    ctx.textBaseline = 'bottom';
-    ctx.fillText(`${units} u`, x + screen + 6, y + 3);
-    ctx.restore();
+  private wireName(wire: number): string {
+    const name = this.busNames.get(wire);
+    if (!name) return `wire ${wire}`;
+    return name.width > 1 ? `${name.label}[${name.bit}]` : name.label;
   }
 
   private hoverAt(sx: number, sy: number): void {
-    for (const w of this.hoverWires) {
-      if (distanceToSegment(sx, sy, w.ax, w.ay, w.bx, w.by) < 5) {
-        this.moveHandler?.({ x: sx, y: sy, text: w.text });
-        return;
-      }
+    const world = this.screenToWorld(sx, sy);
+    const chain = this.chainAt(world.x, world.y);
+    const node = chain[chain.length - 1];
+    if (!node) {
+      this.moveHandler?.(null);
+      return;
     }
-    for (const g of this.hoverGates) {
-      if (inside(g.rect, sx, sy)) {
-        this.moveHandler?.({ x: sx, y: sy, text: g.text });
-        return;
-      }
-    }
-    for (const b of this.hoverBus) {
-      if (distanceToSegment(sx, sy, b.ax, b.ay, b.bx, b.by) < 7) {
-        let value = 0;
-        for (let i = 0; i < b.bus.wires.length; i++) {
-          if (this.cpu.netlist.read(b.bus.wires[i]!)) value |= 1 << i;
+    const u = node.scale * this.zoom;
+    const x = (world.x - node.rect.x) / node.scale;
+    const y = (world.y - node.rect.y) / node.scale;
+    const net = this.cpu.netlist;
+    const values = this.overlay?.values ?? net.values;
+    let text = node.depth === 0 ? '' : `${node.info.label}${node.gateCount > 0 ? `, ${node.gateCount} gates` : ''}`;
+    if (u > 0.05) {
+      const hit = node.sheet.pick(x, y, 6 / u);
+      if (hit.gate >= 0) {
+        const g = node.drawing.gates[hit.gate]!.gate;
+        const a = net.gateA(g);
+        const b = net.gateB(g);
+        text = `NAND #${g}  level ${net.levels[g]}  ${values[a]},${values[b]} -> ${values[net.gateOut(g)]}`;
+      } else if (hit.net >= 0) {
+        const wires = node.drawing.nets[hit.net]!.wires;
+        if (wires.length === 1) {
+          text = `${this.wireName(wires[0]!)} = ${values[wires[0]!]}`;
+        } else {
+          const value = this.busValue(wires);
+          const digits = Math.ceil(wires.length / 4);
+          text = `${this.busNames.get(wires[0]!)?.label ?? 'bus'} = 0x${value.toString(16).toUpperCase().padStart(digits, '0')} (${wires.length} wires)`;
         }
-        this.moveHandler?.({
-          x: sx,
-          y: sy,
-          text: `${b.bus.label} 0x${value.toString(16).toUpperCase().padStart(b.bus.wires.length > 8 ? 4 : 2, '0')} (${b.bus.wires.length} wires)`,
-        });
-        return;
       }
     }
-    for (const n of this.hoverNode) {
-      if (inside(n.rect, sx, sy)) {
-        this.moveHandler?.({ x: sx, y: sy, text: n.text });
-        return;
-      }
-    }
-    this.moveHandler?.(null);
+    this.moveHandler?.(text ? { x: sx, y: sy, text } : null);
   }
 }

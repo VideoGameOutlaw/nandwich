@@ -102,9 +102,9 @@ test('step, reset, theme, tour, and sample controls work', async ({ page }) => {
 
   await page.click('#tour');
   await expect(page.locator('#tour-card')).toBeVisible();
-  await expect(page.locator('#tour-count')).toHaveText('1 / 9');
+  await expect(page.locator('#tour-count')).toHaveText('1 / 10');
   await page.click('#tour-next');
-  await expect(page.locator('#tour-count')).toHaveText('2 / 9');
+  await expect(page.locator('#tour-count')).toHaveText('2 / 10');
   await page.click('#tour-close');
   await expect(page.locator('#tour-card')).toBeHidden();
 
@@ -241,11 +241,97 @@ test('the tour is keyboard accessible', async ({ page }) => {
   await page.goto('/');
   await page.keyboard.press('t');
   await expect(page.locator('#tour-card')).toBeVisible();
-  await expect(page.locator('#tour-count')).toHaveText('1 / 9');
+  await expect(page.locator('#tour-count')).toHaveText('1 / 10');
   await page.keyboard.press('ArrowRight');
-  await expect(page.locator('#tour-count')).toHaveText('2 / 9');
+  await expect(page.locator('#tour-count')).toHaveText('2 / 10');
   await page.keyboard.press('ArrowLeft');
-  await expect(page.locator('#tour-count')).toHaveText('1 / 9');
+  await expect(page.locator('#tour-count')).toHaveText('1 / 10');
   await page.keyboard.press('Escape');
   await expect(page.locator('#tour-card')).toBeHidden();
+});
+
+test('the timing view replays one clock and closes cleanly', async ({ page }) => {
+  const errors = collectErrors(page);
+  await page.goto('/#s=hanoi&hz=1');
+  await page.click('#reset');
+  await page.click('#timing');
+  await expect(page.locator('#timing-panel')).toBeVisible();
+  await expect(page.locator('#timing-stats')).toContainText('settles at');
+  await page.click('#timing-play');
+  await page.click('#timing-canvas', { position: { x: 80, y: 60 } });
+  const at = Number(await page.locator('#timing-canvas').getAttribute('data-delay'));
+  await page.click('#timing-forward');
+  await expect(page.locator('#timing-canvas')).toHaveAttribute('data-delay', String(at + 1));
+  await page.click('#timing-next');
+  await expect(page.locator('#cycle-count')).toHaveText('1 cycle');
+  await page.click('#timing-path');
+  await expect(page.locator('#timing-path')).toHaveText('path: longest');
+  await page.click('#timing-close');
+  await expect(page.locator('#timing-panel')).toBeHidden();
+  expect(errors).toEqual([]);
+});
+
+test('a breakpoint set in the gutter stops the program before its line', async ({ page }) => {
+  await page.goto('/');
+  await page.fill('#source', 'LI R0, 0\nloop:\n  INC R0\n  OUT R0\n  JMP loop\n');
+  await expect(page.locator('#asm-status')).toContainText('4 instructions');
+  await page.click('.gl[data-line="4"]');
+  await expect(page.locator('.gl[data-line="4"]')).toHaveClass(/break/);
+  await setSpeedToMax(page);
+  await page.click('#run');
+  await expect(page.locator('#toast')).toContainText('Breakpoint at line 4');
+  await expect(page.locator('#cycle-count')).toHaveText('2 cycles');
+  await page.click('#run');
+  await expect(page.locator('#cycle-count')).toHaveText('5 cycles');
+});
+
+test('errors are underlined and mnemonics complete', async ({ page }) => {
+  await page.goto('/');
+  await page.fill('#source', 'LI R0, 1\n  BOGUS R1\n');
+  await expect(page.locator('.squiggle')).toHaveCount(1);
+  await expect(page.locator('.gl.error')).toHaveText('2');
+  await page.fill('#source', 'start:\n');
+  await page.locator('#source').press('Control+End');
+  await page.locator('#source').pressSequentially('pu');
+  await expect(page.locator('#complete li').first()).toContainText('PUSH');
+  await page.keyboard.press('Enter');
+  await expect(page.locator('#source')).toHaveValue('start:\nPUSH ');
+  await page.locator('#source').pressSequentially('R3\nCALL st');
+  await expect(page.locator('#complete li').first()).toContainText('start');
+  await page.keyboard.press('Tab');
+  await expect(page.locator('#source')).toHaveValue('start:\nPUSH R3\nCALL start');
+  await expect(page.locator('.squiggle')).toHaveCount(0);
+});
+
+test('MAX runs faster than 8 kHz', async ({ page }) => {
+  const rate = async (slider: string): Promise<number> => {
+    await page.goto('about:blank');
+    await page.goto('/#s=life');
+    await page.evaluate((value) => {
+      const input = document.querySelector<HTMLInputElement>('#speed')!;
+      input.value = value;
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    }, slider);
+    const count = async (): Promise<number> =>
+      Number((await page.locator('#cycle-count').textContent())!.replace(/\D/g, ''));
+    const before = await count();
+    await page.waitForTimeout(2500);
+    return (await count()) - before;
+  };
+  // Slider 74 of 100 on the logarithmic scale is just above 8 kHz.
+  const eight = await rate('74');
+  const max = await rate('100');
+  expect(eight).toBeGreaterThan(0);
+  expect(max).toBeGreaterThan(eight * 2);
+});
+
+test('keyboard: Space presses the focused button and Shift+Tab leaves the editor', async ({ page }) => {
+  await page.goto('/#s=hanoi');
+  await page.click('#reset');
+  await page.locator('#step-instr').focus();
+  await page.keyboard.press('Space');
+  await expect(page.locator('#cycle-count')).toHaveText('1 cycle');
+  await page.locator('#source').focus();
+  await page.keyboard.press('Shift+Tab');
+  await expect(page.locator('#source')).not.toBeFocused();
 });

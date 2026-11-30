@@ -337,7 +337,6 @@ nloop:
   CMPI R4, 8
   JZ ndone
   MOV R5, R4
-  SHL R5
   LI R6, 0x40
   ADD R5, R6
   LD R6, [R5]
@@ -349,7 +348,6 @@ nloop:
   LI R6, 0x51
   ST R5, [R6]
   MOV R5, R4
-  SHL R5
   LI R6, 0x48
   ADD R5, R6
   LD R6, [R5]
@@ -395,7 +393,7 @@ ndone:
 .data 0
 ; glider at upper left
 .byte 0, 0, 0, 0, 2, 0, 4, 0, 7, 0, 0, 0, 0, 0, 0, 0
-; blinker near upper right
+; blinker at middle right
 .byte 0, 0, 0, 0x70, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
 ; second buffer
 .byte 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
@@ -453,6 +451,93 @@ delay:
 .byte 0x81, 0x7F, 0x81, 0x01, 0x83, 0x01, 0xFF, 0xFF
 `;
 
+const RECFIB = `
+; Doubly recursive Fibonacci.
+; fib(R0) returns in R1.
+LI R7, 0x80
+WRSP R7       ; stack below 0x80
+LI R4, 0
+next:
+  MOV R0, R4
+  CALL fib
+  MOV R3, R1
+  CALL printhex
+  LI R5, ' '
+  OUT R5
+  INC R4
+  CMPI R4, 12
+  JNC next
+HLT
+fib:
+  CMPI R0, 2
+  JC fib_rec
+  MOV R1, R0  ; fib(0)=0, fib(1)=1
+  RET
+fib_rec:
+  DEC R0
+  PUSH R0     ; keep n - 1
+  CALL fib
+  POP R0
+  PUSH R1     ; keep fib(n - 1)
+  DEC R0
+  CALL fib
+  POP R2
+  ADD R1, R2
+  RET
+${PRINT_HEX}
+`;
+
+const HANOI = `
+; Towers of Hanoi, four discs.
+; R0 count, R1 from, R2 to, R3 via.
+LI R7, 0x80
+WRSP R7       ; stack below 0x80
+LI R0, 4
+LI R1, 'A'
+LI R2, 'C'
+LI R3, 'B'
+CALL hanoi
+HLT
+hanoi:
+  CMPI R0, 0
+  JNZ hanoi_go
+  RET
+hanoi_go:
+  PUSH R0
+  PUSH R1
+  PUSH R2
+  PUSH R3
+  DEC R0
+  MOV R4, R2  ; swap to and via
+  MOV R2, R3
+  MOV R3, R4
+  CALL hanoi
+  POP R3
+  POP R2
+  POP R1
+  POP R0
+  OUT R1      ; move one disc
+  LI R5, '>'
+  OUT R5
+  OUT R2
+  LI R5, ' '
+  OUT R5
+  PUSH R0
+  PUSH R1
+  PUSH R2
+  PUSH R3
+  DEC R0
+  MOV R4, R1  ; swap from and via
+  MOV R1, R3
+  MOV R3, R4
+  CALL hanoi
+  POP R3
+  POP R2
+  POP R1
+  POP R0
+  RET
+`;
+
 export const SAMPLES: readonly Sample[] = [
   {
     id: 'fibonacci',
@@ -492,9 +577,23 @@ export const SAMPLES: readonly Sample[] = [
   {
     id: 'life',
     name: 'Game of Life',
-    blurb: 'Conway\'s rules on a 16x16 torus-free grid.',
+    blurb: 'Conway\'s rules on a 16x16 bounded grid.',
     source: LIFE,
     suggestedHz: 20000,
+  },
+  {
+    id: 'hanoi',
+    name: 'Towers of Hanoi',
+    blurb: 'Recursive CALL with PUSH and POP on the hardware stack.',
+    source: HANOI,
+    suggestedHz: 200,
+  },
+  {
+    id: 'recfib',
+    name: 'Recursive Fibonacci',
+    blurb: 'Doubly recursive, with nested CALLs.',
+    source: RECFIB,
+    suggestedHz: 2000,
   },
   {
     id: 'teletype',

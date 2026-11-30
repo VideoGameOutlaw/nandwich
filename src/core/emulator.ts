@@ -1,4 +1,4 @@
-import { OP, decode, MEMORY_SIZE, TELETYPE_ADDR, INPUT_ADDR } from './isa.ts';
+import { OP, STACK_FN, decode, MEMORY_SIZE, TELETYPE_ADDR, INPUT_ADDR } from './isa.ts';
 
 export type AluOperation =
   | 'add'
@@ -81,7 +81,7 @@ export function alu(op: AluOperation, a: number, b: number): AluResult {
 export interface ArchitecturalState {
   regs: number[];
   pc: number;
-  ra: number;
+  sp: number;
   z: number;
   n: number;
   c: number;
@@ -95,9 +95,10 @@ export interface MemoryDevice {
   write(addr: number, value: number): void;
 }
 
-function makeMemory(mem: Uint8Array, teletype: number[]): MemoryDevice {
+function makeMemory(mem: Uint8Array, teletype: number[], inputPort: () => number): MemoryDevice {
   return {
     read(addr: number): number {
+      if (addr === INPUT_ADDR) return inputPort() & 255;
       return mem[addr] ?? 0;
     },
     write(addr: number, value: number): void {
@@ -123,7 +124,7 @@ export class Emulator {
   private readonly initialData: Uint8Array;
   private readonly initialMem: Uint8Array;
   pc = 0;
-  ra = 0;
+  sp = 0;
   z = 0;
   n = 0;
   c = 0;
@@ -137,7 +138,7 @@ export class Emulator {
     this.initialData = Uint8Array.from((data ?? []) as ArrayLike<number>);
     this.initialMem = new Uint8Array(MEMORY_SIZE);
     this.initialMem.set(this.initialData.subarray(0, MEMORY_SIZE));
-    this.device = makeMemory(this.mem, this.teletype);
+    this.device = makeMemory(this.mem, this.teletype, () => this.inputPort);
     this.reset();
   }
 
@@ -147,7 +148,7 @@ export class Emulator {
     this.mem.set(this.initialMem);
     this.teletype.length = 0;
     this.pc = 0;
-    this.ra = 0;
+    this.sp = 0;
     this.z = 0;
     this.n = 0;
     this.c = 0;
@@ -252,11 +253,11 @@ export class Emulator {
         this.pc = this.c === 0 ? imm : nextPc;
         return;
       case OP.CALL:
-        this.ra = nextPc;
+        this.push(nextPc);
         this.pc = imm;
         return;
       case OP.RET:
-        this.pc = this.ra;
+        this.pc = this.pop();
         return;
       case OP.IN:
         this.regs[rd] = this.inputPort & 255;
@@ -268,17 +269,34 @@ export class Emulator {
         this.pc = nextPc;
         this.halted = true;
         return;
+      case OP.EXT:
+        if ((imm & 3) === STACK_FN.PUSH) this.push(a);
+        else if ((imm & 3) === STACK_FN.POP) this.regs[rd] = this.pop();
+        else if ((imm & 3) === STACK_FN.RDSP) this.regs[rd] = this.sp;
+        else this.sp = a;
+        break;
       default:
         break;
     }
     this.pc = nextPc;
   }
 
+  private push(value: number): void {
+    this.sp = (this.sp - 1) & 255;
+    this.device.write(this.sp, value);
+  }
+
+  private pop(): number {
+    const value = this.device.read(this.sp);
+    this.sp = (this.sp + 1) & 255;
+    return value;
+  }
+
   state(): ArchitecturalState {
     return {
       regs: Array.from(this.regs),
       pc: this.pc,
-      ra: this.ra,
+      sp: this.sp,
       z: this.z,
       n: this.n,
       c: this.c,
@@ -288,9 +306,6 @@ export class Emulator {
     };
   }
 
-  get inputAddress(): number {
-    return INPUT_ADDR;
-  }
 }
 
 export function decodeTeletype(bytes: readonly number[]): string {

@@ -1,4 +1,4 @@
-import { OPCODE_NAMES, REGISTER_NAMES, decode } from './isa.ts';
+import { OPCODE_NAMES, REGISTER_NAMES, STACK_NAMES, decode } from './isa.ts';
 
 const R = (n: number): string => REGISTER_NAMES[n] ?? 'R0';
 const H = (n: number): string => `0x${(n & 255).toString(16).padStart(2, '0')}`;
@@ -47,6 +47,10 @@ export function disassemble(word: number): string {
     case 25:
     case 26:
       return `${name} ${H(imm)}`;
+    case 31:
+      // Unused bits must be zero or the word would not reassemble to itself.
+      if ((imm & 0xfc) === 0) return `${STACK_NAMES[imm & 3]!} ${R(rd)}`;
+      return `.word 0x${(word & 0xffff).toString(16).padStart(4, '0')}`;
     default:
       return `.word 0x${(word & 0xffff).toString(16).padStart(4, '0')}`;
   }

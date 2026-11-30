@@ -29,21 +29,27 @@ test('gate CPU has a credible size and critical path', () => {
   assert.ok(stats.criticalPath <= 140, `critical path ${stats.criticalPath}`);
 });
 
-test('gate budget partitions every NAND without overlap', () => {
+test('the blocks partition every NAND without gaps or overlap', () => {
   const cpu = new GateCpu();
-  const control = range(cpu, 'decoder') + range(cpu, 'alu-control') + range(cpu, 'flags');
-  const regfile = range(cpu, 'regfile');
-  const alu = range(cpu, 'alu');
-  const pc = range(cpu, 'pc');
-  const buses = range(cpu, 'buses');
-  const other = cpu.netlist.gateCount - control - regfile - alu - pc - buses;
-  assert.equal(control + regfile + alu + pc + buses + other, cpu.netlist.gateCount);
-  assert.ok(control > 300);
-  assert.ok(regfile > 1000);
-  assert.ok(alu > 1000);
-  assert.ok(pc > 300);
-  assert.ok(buses > 40);
-  assert.ok(other >= 1, `clock/constants ${other}`);
+  let at = 1; // gate 0 is the shared clock inverter
+  for (const block of cpu.blocks.children) {
+    if (block.kind === 'memory') continue;
+    assert.equal(block.gateStart, at, block.id);
+    at = block.gateEnd;
+    const walk = (b: typeof block): void => {
+      if (b.children.length === 0) return;
+      let inner = b.gateStart;
+      for (const child of b.children) {
+        assert.equal(child.gateStart, inner, child.id);
+        inner = child.gateEnd;
+        walk(child);
+      }
+      assert.equal(inner, b.gateEnd, b.id);
+    };
+    walk(block);
+  }
+  assert.equal(at, cpu.netlist.gateCount);
+  assert.equal(cpu.netlist.flipFlops.length, 64 + 3 + 8 + 8 + 1);
 });
 
 test('every sample matches the reference emulator through gates', () => {
@@ -61,7 +67,7 @@ test('every sample matches the reference emulator through gates', () => {
     const c = cpu.state();
     const e = emu.state();
     assert.equal(c.pc, e.pc, `${sample.id} pc`);
-    assert.equal(c.ra, e.ra, `${sample.id} ra`);
+    assert.equal(c.sp, e.sp, `${sample.id} ra`);
     assert.deepEqual(c.regs, e.regs, `${sample.id} registers`);
     assert.deepEqual(c.teletype, e.teletype, `${sample.id} teletype`);
     assert.equal(c.halted, e.halted, `${sample.id} halted`);

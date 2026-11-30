@@ -68,3 +68,8 @@ test('empty and hostile hashes are ignored', () => {
   assert.deepEqual(decodeHash('#'), {});
   assert.deepEqual(decodeHash(`#${'a'.repeat(50000)}`), {});
 });
+
+test('a block deep link is read but hostile ids are dropped', () => {
+  assert.equal(decodeHash('#b=cla-lo').block, 'cla-lo');
+  assert.equal(decodeHash('#b=<script>').block, undefined);
+});

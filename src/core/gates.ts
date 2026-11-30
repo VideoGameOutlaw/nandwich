@@ -7,6 +7,20 @@ export interface NetlistStats {
   criticalPath: number;
 }
 
+/** One nine-NAND D flip-flop: its data and output wires and its first gate. */
+export interface FlipFlop {
+  d: Wire;
+  q: Wire;
+  gate: Gate;
+}
+
+export interface NetlistMeta {
+  /** 1 for gates built with `rawNand`, whose delay is not combinational. */
+  raw: Uint8Array;
+  flipFlops: FlipFlop[];
+  constants: Map<Wire, 0 | 1>;
+}
+
 /**
  * Mutable circuit builder. Gates are two-input NANDs only. `rawNand` is used
  * inside primitives whose internal delays are not part of the combinational
@@ -19,6 +33,9 @@ export class Circuit {
   private readonly depths: number[] = [0];
   private readonly seedWires: number[] = [];
   private readonly seedValues: number[] = [];
+  private readonly rawFlags: number[] = [];
+  private readonly flipFlops: FlipFlop[] = [];
+  private readonly constants = new Map<Wire, 0 | 1>();
   private wireCount = 0;
 
   get gates(): number {
@@ -40,16 +57,31 @@ export class Circuit {
     this.seedValues.push(value);
   }
 
+  /** A wire tied permanently to 0 or 1. */
+  constant(value: 0 | 1): Wire {
+    const w = this.newWire();
+    this.constants.set(w, value);
+    if (value === 1) this.seed(w, 1);
+    return w;
+  }
+
+  /** Records that the nine gates starting at `gate` are one flip-flop. */
+  flipFlop(d: Wire, q: Wire, gate: Gate): void {
+    this.flipFlops.push({ d, q, gate });
+  }
+
   rawNand(a: Wire, b: Wire, out?: Wire): Wire {
     const o = out ?? this.newWire();
     this.ga.push(a);
     this.gb.push(b);
     this.go.push(o);
+    this.rawFlags.push(1);
     return o;
   }
 
   nand(a: Wire, b: Wire, out?: Wire): Wire {
     const o = this.rawNand(a, b, out);
+    this.rawFlags[this.rawFlags.length - 1] = 0;
     const da = this.depths[a] ?? 0;
     const db = this.depths[b] ?? 0;
     this.depths[o] = 1 + (da > db ? da : db);
@@ -97,8 +129,11 @@ export class Circuit {
     const gO = Int32Array.from(this.go);
     const seeds = Int32Array.from(this.seedWires);
     const seedValues = Int32Array.from(this.seedValues);
-    const depths = Int32Array.from(this.depths);
-    return new Netlist(gA, gB, gO, wireCount, seeds, seedValues, depths);
+    return new Netlist(gA, gB, gO, wireCount, seeds, seedValues, {
+      raw: Uint8Array.from(this.rawFlags),
+      flipFlops: this.flipFlops.slice(),
+      constants: new Map(this.constants),
+    });
   }
 }
 
@@ -118,8 +153,14 @@ export class Netlist {
   readonly wireCount: number;
   readonly criticalPath: number;
   readonly values: Uint8Array;
+  /** Combinational depth of every gate; flip-flop internals are level 0. */
   readonly levels: Int32Array;
   readonly driver: Int32Array;
+  readonly raw: Uint8Array;
+  readonly flipFlops: readonly FlipFlop[];
+  readonly constants: ReadonlyMap<Wire, 0 | 1>;
+  /** Combinational gates, each after every gate that drives it. */
+  readonly topological: Int32Array;
 
   private readonly inA: Int32Array;
   private readonly inB: Int32Array;
@@ -142,7 +183,7 @@ export class Netlist {
     wireCount: number,
     seeds: Int32Array,
     seedValues: Int32Array,
-    depths: Int32Array,
+    meta: NetlistMeta,
   ) {
     this.gateCount = inA.length;
     this.wireCount = wireCount;
@@ -180,24 +221,51 @@ export class Netlist {
     this.fanStart = counts;
     this.fanList = list;
 
-    const levels = new Int32Array(this.gateCount);
-    let maxPath = 0;
-    for (let w = 0; w < wireCount; w++) {
-      const d = depths[w] ?? 0;
-      if (d > maxPath) maxPath = d;
-    }
-    for (let g = 0; g < this.gateCount; g++) {
-      const da = depths[this.inA[g]!] ?? 0;
-      const db = depths[this.inB[g]!] ?? 0;
-      levels[g] = 1 + (da > db ? da : db);
-    }
-    this.criticalPath = maxPath;
-    this.levels = levels;
+    this.raw = meta.raw;
+    this.flipFlops = meta.flipFlops;
+    this.constants = meta.constants;
     this.driver = new Int32Array(wireCount).fill(-1);
     for (let g = 0; g < this.gateCount; g++) this.driver[this.out[g]!] = g;
-    this.order = new Int32Array(this.gateCount);
-    for (let g = 0; g < this.gateCount; g++) this.order[g] = g;
-    this.order.sort((x, y) => levels[x]! - levels[y]!);
+
+    // Kahn's algorithm over the combinational gates. Flip-flop gates are raw,
+    // so their outputs count as sources at depth zero.
+    const levels = new Int32Array(this.gateCount);
+    const pending = new Uint8Array(this.gateCount);
+    const isComb = (w: Wire): boolean => {
+      const d = this.driver[w]!;
+      return d >= 0 && this.raw[d] === 0;
+    };
+    const ready: number[] = [];
+    let combCount = 0;
+    for (let g = 0; g < this.gateCount; g++) {
+      if (this.raw[g] === 1) continue;
+      combCount++;
+      pending[g] = (isComb(inA[g]!) ? 1 : 0) + (isComb(inB[g]!) ? 1 : 0);
+      if (pending[g] === 0) ready.push(g);
+    }
+    let maxPath = 0;
+    for (let i = 0; i < ready.length; i++) {
+      const g = ready[i]!;
+      const da = isComb(inA[g]!) ? levels[this.driver[inA[g]!]!]! : 0;
+      const db = isComb(inB[g]!) ? levels[this.driver[inB[g]!]!]! : 0;
+      const level = 1 + Math.max(da, db);
+      levels[g] = level;
+      if (level > maxPath) maxPath = level;
+      const o = out[g]!;
+      for (let k = counts[o]!; k < counts[o + 1]!; k++) {
+        const next = list[k]!;
+        if (this.raw[next] === 1) continue;
+        pending[next] = pending[next]! - 1;
+        if (pending[next] === 0) ready.push(next);
+      }
+    }
+    if (ready.length !== combCount) throw new Error('combinational loop in netlist');
+    this.topological = Int32Array.from(ready);
+    this.criticalPath = maxPath;
+    this.levels = levels;
+    const rawGates: number[] = [];
+    for (let g = 0; g < this.gateCount; g++) if (this.raw[g] === 1) rawGates.push(g);
+    this.order = Int32Array.from([...rawGates, ...ready]);
   }
 
   reset(): void {
@@ -230,6 +298,39 @@ export class Netlist {
 
   read(wire: Wire): 0 | 1 {
     return (this.values[wire] ?? 0) as 0 | 1;
+  }
+
+  /** Replaces every wire value with an already settled set. */
+  loadValues(values: Uint8Array): void {
+    if (values.length !== this.wireCount) throw new Error('wire value count mismatch');
+    this.values.set(values);
+    this.head = 0;
+    this.tail = 0;
+    this.queued.fill(0);
+  }
+
+  /** Gates that read a wire, as a range of `fanout`. */
+  consumers(wire: Wire): Int32Array {
+    return this.fanList.subarray(this.fanStart[wire]!, this.fanStart[wire + 1]!);
+  }
+
+  /** The longest combinational chain of gates, from source to sink. */
+  longestPath(): Gate[] {
+    let end = -1;
+    for (let g = 0; g < this.gateCount; g++) {
+      if (this.raw[g] === 0 && (end < 0 || this.levels[g]! > this.levels[end]!)) end = g;
+    }
+    const path: Gate[] = [];
+    while (end >= 0) {
+      path.push(end);
+      const want = this.levels[end]! - 1;
+      const da = this.driver[this.inA[end]!]!;
+      const db = this.driver[this.inB[end]!]!;
+      if (want <= 0) break;
+      if (da >= 0 && this.raw[da] === 0 && this.levels[da] === want) end = da;
+      else end = db;
+    }
+    return path.reverse();
   }
 
   gateA(g: Gate): Wire {

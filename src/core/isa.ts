@@ -30,7 +30,11 @@ export const OP = {
   IN: 28,
   OUT: 29,
   HLT: 30,
+  EXT: 31,
 } as const;
+
+/** Function field (bits 1-0) of opcode 31, the stack instructions. */
+export const STACK_FN = { PUSH: 0, POP: 1, RDSP: 2, WRSP: 3 } as const;
 
 export type Opcode = (typeof OP)[keyof typeof OP];
 
@@ -49,7 +53,9 @@ export type AluOp =
   | 'inc'
   | 'dec';
 
+/** 0 ALU, 1 memory, 2 immediate, 3 port (input, or SP when spRead is set). */
 export type WbSel = 0 | 1 | 2 | 3;
+export type StackOp = 'none' | 'push' | 'pop' | 'set';
 export type BranchKind = 'none' | 'jmp' | 'jz' | 'jnz' | 'jc' | 'jnc' | 'call' | 'ret';
 
 export interface ControlSpec {
@@ -59,7 +65,9 @@ export interface ControlSpec {
   flagWrite: boolean;
   halt: boolean;
   outWrite: boolean;
-  raLoad: boolean;
+  stack: StackOp;
+  spRead: boolean;
+  storePc: boolean;
   aluSrcImm: boolean;
   wbSel: WbSel;
   aluOp: AluOp;
@@ -76,7 +84,9 @@ const NONE: ControlSpec = {
   flagWrite: false,
   halt: false,
   outWrite: false,
-  raLoad: false,
+  stack: 'none',
+  spRead: false,
+  storePc: false,
   aluSrcImm: false,
   wbSel: 0,
   aluOp: 'none',
@@ -90,6 +100,7 @@ function spec(patch: Partial<ControlSpec>): ControlSpec {
   return { ...NONE, ...patch };
 }
 
+/** One row per decode line: opcodes 0-30, then the four stack functions. */
 export const CONTROL: readonly ControlSpec[] = [
   spec({}),
   spec({ regWrite: true, wbSel: 2 }),
@@ -117,12 +128,16 @@ export const CONTROL: readonly ControlSpec[] = [
   spec({ branch: 'jnz' }),
   spec({ branch: 'jc' }),
   spec({ branch: 'jnc' }),
-  spec({ branch: 'call', raLoad: true }),
-  spec({ branch: 'ret' }),
+  spec({ branch: 'call', stack: 'push', memWrite: true, storePc: true }),
+  spec({ branch: 'ret', stack: 'pop', memRead: true }),
   spec({ regWrite: true, wbSel: 3 }),
   spec({ outWrite: true }),
   spec({ halt: true }),
-  spec({}),
+  // Opcode 31 is split by its function field into four more lines.
+  spec({ stack: 'push', memWrite: true, storeFromRd: true }),
+  spec({ stack: 'pop', memRead: true, regWrite: true, wbSel: 1 }),
+  spec({ regWrite: true, wbSel: 3, spRead: true }),
+  spec({ stack: 'set' }),
 ];
 
 export interface Decoded {
@@ -143,6 +158,10 @@ export function encodeI(op: number, rd: number, imm: number): number {
 
 export function encodeReg(op: number, rd: number): number {
   return ((op & 31) << 11) | ((rd & 7) << 8);
+}
+
+export function encodeStack(fn: number, rd: number): number {
+  return (OP.EXT << 11) | ((rd & 7) << 8) | (fn & 3);
 }
 
 export function encodeImm8(op: number, imm: number): number {
@@ -194,7 +213,48 @@ export const OPCODE_NAMES: readonly string[] = [
   'IN',
   'OUT',
   'HLT',
-  'RESERVED',
+  'EXT',
+];
+
+export const STACK_NAMES: readonly string[] = ['PUSH', 'POP', 'RDSP', 'WRSP'];
+
+/** Every mnemonic the assembler accepts, with operands and meaning. */
+export const MNEMONIC_HELP: ReadonlyArray<{ name: string; operands: string; help: string }> = [
+  { name: 'NOP', operands: '', help: 'do nothing' },
+  { name: 'LI', operands: 'rd, imm8', help: 'rd = imm8' },
+  { name: 'LD', operands: 'rd, [rs]', help: 'rd = mem[rs]' },
+  { name: 'ST', operands: 'rs, [rd]', help: 'mem[rd] = rs' },
+  { name: 'LDA', operands: 'rd, addr', help: 'rd = mem[addr]' },
+  { name: 'STA', operands: 'rs, addr', help: 'mem[addr] = rs' },
+  { name: 'MOV', operands: 'rd, rs', help: 'rd = rs' },
+  { name: 'ADD', operands: 'rd, rs', help: 'rd = rd + rs' },
+  { name: 'ADDI', operands: 'rd, imm8', help: 'rd = rd + imm8' },
+  { name: 'SUB', operands: 'rd, rs', help: 'rd = rd - rs' },
+  { name: 'SUBI', operands: 'rd, imm8', help: 'rd = rd - imm8' },
+  { name: 'AND', operands: 'rd, rs', help: 'rd = rd & rs' },
+  { name: 'OR', operands: 'rd, rs', help: 'rd = rd | rs' },
+  { name: 'XOR', operands: 'rd, rs', help: 'rd = rd ^ rs' },
+  { name: 'SHL', operands: 'rd', help: 'shift left, C = old bit 7' },
+  { name: 'SHR', operands: 'rd', help: 'shift right, C = old bit 0' },
+  { name: 'CMP', operands: 'rd, rs', help: 'flags of rd - rs' },
+  { name: 'CMPI', operands: 'rd, imm8', help: 'flags of rd - imm8' },
+  { name: 'NOT', operands: 'rd', help: 'rd = ~rd' },
+  { name: 'INC', operands: 'rd', help: 'rd = rd + 1' },
+  { name: 'DEC', operands: 'rd', help: 'rd = rd - 1' },
+  { name: 'JMP', operands: 'addr', help: 'pc = addr' },
+  { name: 'JZ', operands: 'addr', help: 'jump if Z' },
+  { name: 'JNZ', operands: 'addr', help: 'jump if not Z' },
+  { name: 'JC', operands: 'addr', help: 'jump if C (rd >= rs)' },
+  { name: 'JNC', operands: 'addr', help: 'jump if not C (rd < rs)' },
+  { name: 'CALL', operands: 'addr', help: 'push pc + 1, pc = addr' },
+  { name: 'RET', operands: '', help: 'pop pc' },
+  { name: 'IN', operands: 'rd', help: 'rd = input port' },
+  { name: 'OUT', operands: 'rs', help: 'write rs to the teletype' },
+  { name: 'HLT', operands: '', help: 'halt' },
+  { name: 'PUSH', operands: 'rs', help: 'SP = SP - 1, mem[SP] = rs' },
+  { name: 'POP', operands: 'rd', help: 'rd = mem[SP], SP = SP + 1' },
+  { name: 'RDSP', operands: 'rd', help: 'rd = SP' },
+  { name: 'WRSP', operands: 'rs', help: 'SP = rs' },
 ];
 
 export const MEMORY_SIZE = 256;

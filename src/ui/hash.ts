@@ -8,6 +8,8 @@ export interface ShareState {
   x: number;
   y: number;
   source?: string;
+  /** Block to open on load; read from links, never written. */
+  block?: string;
 }
 
 export const HZ_MAX = 200000;
@@ -88,6 +90,8 @@ export function decodeHash(hash: string): Partial<ShareState> {
     const value = Number(y);
     if (Number.isFinite(value)) out.y = clampNumber(value, -POS_LIMIT, POS_LIMIT, 0);
   }
+  const block = params.get('b');
+  if (block !== null && /^[A-Za-z0-9-]{1,32}$/.test(block)) out.block = block;
   const src = params.get('src');
   if (src !== null && src.length <= SOURCE_LIMIT * 2) {
     const decoded = decodeBase64(src);

@@ -1,9 +1,11 @@
 import {
   OP,
+  STACK_FN,
   encodeI,
   encodeImm8,
   encodeR,
   encodeReg,
+  encodeStack,
 } from './isa.ts';
 
 export interface Diagnostic {
@@ -35,6 +37,7 @@ interface ParsedLine {
   directiveArg?: string;
   directiveColumn?: number;
   mnemonic?: string;
+  column?: number;
   operands?: Operand[];
 }
 
@@ -66,7 +69,9 @@ function splitOperands(text: string, column: number): Operand[] {
     const raw = text.slice(start, end);
     const lead = raw.length - raw.trimStart().length;
     const trimmed = raw.trim();
-    if (trimmed.length > 0) out.push({ text: trimmed, column: column + start + lead });
+    if (trimmed.length > 0 || out.length > 0 || end < text.length) {
+      out.push({ text: trimmed, column: column + start + lead });
+    }
     start = end + 1;
   };
   for (let i = 0; i < text.length; i++) {
@@ -136,7 +141,7 @@ function parseLine(raw: string, line: number, diagnostics: Diagnostic[]): Parsed
   const rest = text.slice(i);
   const lead = rest.length - rest.trimStart().length;
   const operands = splitOperands(rest.trimStart(), columnOffset + i + lead);
-  return { line, labels, segment: 'code', kind: 'instruction', mnemonic, operands };
+  return { line, labels, segment: 'code', kind: 'instruction', mnemonic, column: columnOffset, operands };
 }
 
 class ExprError extends Error {
@@ -330,6 +335,7 @@ class ExprParser {
 
   private parsePrimary(): number {
     const token = this.next();
+    if (token.kind === 'eof') throw new ExprError(token.column, 'expected a value');
     if (token.kind === 'number') return token.value;
     if (token.kind === 'ident') {
       const value = this.symbols.get(token.text);
@@ -452,7 +458,7 @@ function requireOperands(
   if (operands.length !== count) {
     diagnostics.push({
       line: parsed.line,
-      column: 1,
+      column: parsed.column ?? 1,
       message: `${parsed.mnemonic} expects ${count} operand${count === 1 ? '' : 's'}, got ${operands.length}`,
     });
     while (operands.length < count) operands.push({ text: '0', column: 1 });
@@ -562,7 +568,7 @@ export function assemble(source: string): AssembleResult {
     if (segment === 'data') {
       diagnostics.push({
         line: item.line,
-        column: 1,
+        column: item.column ?? 1,
         message: 'instructions must not appear in a data section',
       });
     }
@@ -638,11 +644,12 @@ export function assemble(source: string): AssembleResult {
 
     const mnemonic = item.mnemonic ?? '';
     let value = 0;
-    const op = (OP as Record<string, number>)[mnemonic];
+    const stackFn = (STACK_FN as Record<string, number>)[mnemonic];
+    const op = stackFn !== undefined ? OP.EXT : mnemonic === 'EXT' ? undefined : (OP as Record<string, number>)[mnemonic];
     if (op === undefined) {
       diagnostics.push({
         line: item.line,
-        column: 1,
+        column: item.column ?? 1,
         message: `unknown mnemonic '${mnemonic}'`,
       });
       if (codeAddr < 256) codeAddr++;
@@ -656,7 +663,7 @@ export function assemble(source: string): AssembleResult {
         if ((item.operands ?? []).length !== 0) {
           diagnostics.push({
             line: item.line,
-            column: 1,
+            column: item.column ?? 1,
             message: `${mnemonic} takes no operands`,
           });
         }
@@ -734,6 +741,14 @@ export function assemble(source: string): AssembleResult {
         value = encodeReg(op, rd);
         break;
       }
+      case 'PUSH':
+      case 'POP':
+      case 'RDSP':
+      case 'WRSP': {
+        const ops = requireOperands(item, 1, diagnostics);
+        value = encodeStack(stackFn!, parseRegister(ops[0]!, diagnostics, item.line));
+        break;
+      }
       case 'JMP':
       case 'JZ':
       case 'JNZ':
@@ -755,7 +770,7 @@ export function assemble(source: string): AssembleResult {
       default:
         diagnostics.push({
           line: item.line,
-          column: 1,
+          column: item.column ?? 1,
           message: `mnemonic '${mnemonic}' is not implemented`,
         });
     }

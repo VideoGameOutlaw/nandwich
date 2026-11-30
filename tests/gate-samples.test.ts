@@ -33,6 +33,12 @@ test('halting samples reach their expected output through the gates', () => {
     },
     { id: 'multdiv', expected: '8F\n0D 00\n' },
     { id: 'bubble', expected: '00 01 02 03 04 05 06 07 08 09 ' },
+    { id: 'recfib', expected: '00 01 01 02 03 05 08 0D 15 22 37 59 ' },
+    {
+      id: 'hanoi',
+      expected:
+        'A>B A>C B>C A>B C>A C>B A>B A>C B>C B>A C>A B>C A>B A>C B>C ',
+    },
     { id: 'teletype', expected: 'NANDWICH - NAND GATES\n' },
   ];
   for (const item of cases) {

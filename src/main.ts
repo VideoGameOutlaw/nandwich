@@ -1,11 +1,16 @@
 import './style.css';
+import './panels.css';
+import './tools.css';
 import { GateCpu } from './core/cpu.ts';
 import { assemble, type Diagnostic } from './core/assembler.ts';
 import { disassemble } from './core/disassembler.ts';
 import { decodeTeletype } from './core/emulator.ts';
 import { DEFAULT_SAMPLE, SAMPLES, sampleById, type Sample } from './core/programs.ts';
 import { Editor } from './ui/editor.ts';
+import { renderGateBudget, setupFlags, setupRegisters } from './ui/panels.ts';
 import { Schematic } from './ui/schematic.ts';
+import { TimingPanel } from './ui/timing-panel.ts';
+import { TOUR } from './ui/tour.ts';
 import {
   HZ_MAX,
   decodeHash,
@@ -59,7 +64,7 @@ const canvas = el<HTMLCanvasElement>('schematic');
 const displayCtx = displayCanvas.getContext('2d');
 const sheet = el<HTMLElement>('side');
 const sheetGrip = el<HTMLElement>('sheet-grip');
-const errorEl = el<HTMLElement>('webgl-error');
+const errorEl = el<HTMLElement>('render-error');
 
 for (const sample of SAMPLES) {
   const option = document.createElement('option');
@@ -101,6 +106,10 @@ let hashTimer: ReturnType<typeof setTimeout> | undefined;
 let assembleTimer: ReturnType<typeof setTimeout> | undefined;
 let toastTimer: ReturnType<typeof setTimeout> | undefined;
 let tourIndex = -1;
+let breaks: Uint8Array = new Uint8Array(256);
+let breakLines: ReadonlySet<number> = new Set();
+let timing: TimingPanel | null = null;
+let clockRate = 0;
 let theme: ThemeName = 'light';
 
 const editor = new Editor(sourceRoot, (source) => {
@@ -110,6 +119,10 @@ const editor = new Editor(sourceRoot, (source) => {
   scheduleAssemble(source);
   scheduleHash();
   if (running) setRunning(false);
+});
+editor.onBreakpoints((lines) => {
+  breakLines = lines;
+  mapBreakpoints();
 });
 
 function savedTheme(): ThemeName {
@@ -130,11 +143,6 @@ function applyTheme(next: ThemeName): void {
   themeButton.innerHTML = next === 'dark' ? SUN : MOON;
   themeButton.setAttribute('aria-label', next === 'dark' ? 'Use light theme' : 'Use dark theme');
   scene?.setTheme(next);
-  try {
-    localStorage.setItem('nandwich-theme', next);
-  } catch {
-    // Ignore storage failures.
-  }
   drawDisplay();
 }
 
@@ -177,16 +185,21 @@ function scheduleAssemble(source: string): void {
   }, 180);
 }
 
+function mapBreakpoints(): void {
+  breaks = Uint8Array.from(lineForWord, (line) => (line > 0 && breakLines.has(line) ? 1 : 0));
+}
+
 function assembleNow(source: string, reset: boolean): boolean {
   const result = assemble(source);
   diagnostics = result.diagnostics;
+  editor.setDiagnostics(diagnostics);
   if (diagnostics.length > 0) {
     const first = diagnostics[0]!;
     asmStatus.textContent = `${diagnostics.length} error${diagnostics.length === 1 ? '' : 's'}`;
     diagnosticEl.hidden = false;
     diagnosticEl.textContent = `line ${first.line}:${first.column}  ${first.message}`;
     diagnosticEl.onclick = () => editor.gotoLine(first.line);
-    editor.setCurrentLine(first.line, true);
+    editor.setCurrentLine(0);
     return false;
   }
   diagnosticEl.hidden = true;
@@ -194,6 +207,7 @@ function assembleNow(source: string, reset: boolean): boolean {
   data = result.data;
   lineForWord = result.lineForWord;
   words = result.words;
+  mapBreakpoints();
   asmStatus.textContent = `${words} instruction${words === 1 ? '' : 's'} · ${cpu.netlist.gateCount.toLocaleString()} NAND gates`;
   if (reset) {
     cpu.loadProgram(code, data);
@@ -204,6 +218,7 @@ function assembleNow(source: string, reset: boolean): boolean {
     setRunning(false);
     updateUI(true);
     scene?.requestRender();
+    timing?.refresh();
   }
   return true;
 }
@@ -218,6 +233,7 @@ function loadSample(id: string): void {
   currentSample = sample;
   currentSampleId = sample.id;
   sampleSelect.value = sample.id;
+  editor.clearBreakpoints();
   editor.setSource(sample.source);
   setSpeed(sample.suggestedHz);
   assembleNow(sample.source, true);
@@ -230,10 +246,15 @@ function setRunning(next: boolean): void {
     cancelAssemble();
     assembleNow(editor.getSource(), true);
   }
+  if (next && diagnostics.length > 0) {
+    showToast('Fix the assembly errors before running.');
+    return;
+  }
   if (next && cpu.isHalted()) {
     showToast('CPU is halted. Reset to run again.');
     return;
   }
+  if (next) timing?.close();
   running = next;
   runButton.setAttribute('aria-pressed', next ? 'true' : 'false');
   runButton.innerHTML = next ? `${PAUSE}<span>pause</span>` : `${PLAY}<span>run</span>`;
@@ -254,6 +275,7 @@ function doStep(): void {
   updateUI(true);
   editor.setCurrentLine(lastLine, true);
   scene?.requestRender();
+  timing?.refresh();
 }
 
 function resetCpu(): void {
@@ -354,6 +376,12 @@ function drawDisplay(): void {
   displayCtx.globalAlpha = 1;
 }
 
+function formatRate(rate: number): string {
+  if (rate >= 1e6) return `${(rate / 1e6).toFixed(2)}M`;
+  if (rate >= 1e4) return `${Math.round(rate / 1000)}k`;
+  return Math.round(rate).toLocaleString();
+}
+
 function updateUI(force = false): void {
   const now = performance.now();
   if (!force && now - lastUiAt < 50) return;
@@ -361,9 +389,9 @@ function updateUI(force = false): void {
   updateRegisters();
   updateFlags();
   const pc = cpu.readPc();
-  const ra = cpu.readRa();
+  const sp = cpu.readSp();
   const halted = cpu.isHalted();
-  pcRaEl.textContent = `PC ${pc.toString(16).toUpperCase().padStart(2, '0')} · RA ${ra.toString(16).toUpperCase().padStart(2, '0')}`;
+  pcRaEl.textContent = `PC ${pc.toString(16).toUpperCase().padStart(2, '0')} · SP ${sp.toString(16).toUpperCase().padStart(2, '0')}`;
   cycleEl.textContent = `${cycles.toLocaleString()} cycle${cycles === 1 ? '' : 's'}`;
   currentInstrEl.textContent = `${
     lastLine > 0 ? String(lastLine).padStart(3, ' ') : '   '
@@ -377,7 +405,9 @@ function updateUI(force = false): void {
   updateTeletype();
   updateMemory();
   drawDisplay();
-  stageStats.textContent = `${cpu.netlist.gateCount.toLocaleString()} gates · ${cpu.netlist.criticalPath} NAND deep · ${cycles.toLocaleString()} cycles`;
+  stageStats.textContent = `${cpu.netlist.gateCount.toLocaleString()} gates · ${cpu.netlist.criticalPath} NAND deep · ${
+    running && clockRate > 0 ? `${formatRate(clockRate)} clocks/s` : `${cycles.toLocaleString()} cycles`
+  }`;
 }
 
 function renderCrumb(path: import('./ui/schematic.ts').SceneNode[]): void {
@@ -430,64 +460,6 @@ function writeHash(): void {
   }
 }
 
-const TOUR: Array<{
-  title: string;
-  text: string;
-  node: string;
-  gate?: boolean;
-  fit?: boolean;
-}> = [
-  {
-    title: 'One gate',
-    text: 'Everything here is a two-input NAND. Its output is low only when both inputs are high.',
-    node: 'decoder',
-    gate: true,
-  },
-  {
-    title: 'Invert and combine',
-    text: 'Tie the inputs together and a NAND becomes NOT. AND, OR and XOR are a handful of NANDs each.',
-    node: 'logic',
-    gate: true,
-  },
-  {
-    title: 'Add with carries',
-    text: 'A full adder sums three bits. Eight full adders, split into two lookahead blocks, form the 8-bit adder.',
-    node: 'cla',
-  },
-  {
-    title: 'The ALU',
-    text: 'The arithmetic unit adds, subtracts, shifts and compares. Z, N and C are captured in three flip-flops.',
-    node: 'alu',
-  },
-  {
-    title: 'State',
-    text: 'Each register bit is a positive-edge D flip-flop made from nine NANDs and a shared clock inverter.',
-    node: 'reg0',
-    gate: true,
-  },
-  {
-    title: 'Decode',
-    text: 'Five opcode bits become thirty-two decode lines. The control unit turns them into write enables and mux selects.',
-    node: 'decoder',
-  },
-  {
-    title: 'Program counter',
-    text: 'One 16-bit instruction is fetched per clock. Branches load a new address; CALL saves the return address in RA.',
-    node: 'pc',
-  },
-  {
-    title: 'Memory',
-    text: '256 bytes of RAM, the 16x16 display and the teletype share one address space. Writes happen on the clock edge.',
-    node: 'memory',
-  },
-  {
-    title: 'The whole machine',
-    text: 'That is Nandwich: a few thousand NANDs, one clock, executing the program in the editor through real gates.',
-    node: 'cpu',
-    fit: true,
-  },
-];
-
 function applyTourStep(): void {
   const step = TOUR[tourIndex];
   if (!step) return;
@@ -527,92 +499,6 @@ function prevTour(): void {
   }
 }
 
-function computeGateBudget(): Array<{ label: string; count: number }> {
-  const find = (id: string, from = cpu.blocks): import('./core/cpu.ts').BlockInfo | undefined => {
-    if (from.id === id) return from;
-    for (const child of from.children) {
-      const found = find(id, child);
-      if (found) return found;
-    }
-    return undefined;
-  };
-  const range = (id: string): number => {
-    const block = find(id);
-    return block ? Math.max(0, block.gateEnd - block.gateStart) : 0;
-  };
-  const control = range('decoder') + range('alu-control') + range('flags');
-  const regfile = range('regfile');
-  const alu = range('alu');
-  const pc = range('pc');
-  const buses = range('buses');
-  const total = cpu.netlist.gateCount;
-  const other = Math.max(0, total - control - regfile - alu - pc - buses);
-  return [
-    { label: 'Control', count: control },
-    { label: 'Registers', count: regfile },
-    { label: 'ALU', count: alu },
-    { label: 'PC + branch', count: pc },
-    { label: 'Buses', count: buses },
-    { label: 'Writeback / clock', count: other },
-  ];
-}
-
-function renderGateBudget(): void {
-  const rows = computeGateBudget();
-  const max = Math.max(...rows.map((r) => r.count), 1);
-  gateTableEl.textContent = '';
-  for (const row of rows) {
-    const line = document.createElement('div');
-    line.className = 'gate-row';
-    const label = document.createElement('span');
-    label.className = 'gate-label';
-    label.textContent = row.label;
-    const barWrap = document.createElement('span');
-    barWrap.className = 'gate-bar-wrap';
-    const bar = document.createElement('span');
-    bar.className = 'gate-bar';
-    bar.style.width = `${(row.count / max) * 100}%`;
-    barWrap.appendChild(bar);
-    const count = document.createElement('span');
-    count.className = 'gate-count';
-    count.textContent = row.count.toLocaleString();
-    line.append(label, barWrap, count);
-    gateTableEl.appendChild(line);
-  }
-  gateTotalEl.textContent = `${cpu.netlist.gateCount.toLocaleString()} NANDs`;
-  gateNoteEl.textContent = `Critical path: ${cpu.netlist.criticalPath} NAND delays. ${cpu.netlist.wireCount.toLocaleString()} wires. RAM, display and teletype are device models, not gates. Branch selection gates are counted with the PC.`;
-}
-
-function setupRegisters(): void {
-  regsEl.textContent = '';
-  for (let i = 0; i < 8; i++) {
-    const cell = document.createElement('div');
-    cell.className = 'reg';
-    const name = document.createElement('span');
-    name.className = 'reg-name';
-    name.textContent = `R${i}`;
-    const value = document.createElement('span');
-    value.className = 'reg-value';
-    value.textContent = '00';
-    const bits = document.createElement('span');
-    bits.className = 'reg-bits';
-    bits.textContent = '00000000';
-    cell.append(name, value, bits);
-    regsEl.appendChild(cell);
-  }
-}
-
-function setupFlags(): void {
-  flagsEl.textContent = '';
-  for (const key of ['z', 'n', 'c']) {
-    const flag = document.createElement('span');
-    flag.className = 'flag';
-    flag.dataset.flag = key;
-    flag.textContent = key.toUpperCase();
-    flagsEl.appendChild(flag);
-  }
-}
-
 function applySharedState(): void {
   const shared = decodeHash(location.hash);
   const sample = shared.sample ? sampleById(shared.sample) : sampleById(DEFAULT_SAMPLE);
@@ -621,9 +507,9 @@ function applySharedState(): void {
   theme = shared.theme ?? savedTheme();
   applyTheme(theme);
   setSpeed(shared.hz ?? sample.suggestedHz);
-  setupRegisters();
-  setupFlags();
-  renderGateBudget();
+  setupRegisters(regsEl);
+  setupFlags(flagsEl);
+  renderGateBudget(cpu, gateTableEl, gateTotalEl, gateNoteEl);
   const source = shared.source ?? sample.source;
   sampleSelect.value = shared.source ? 'custom' : sample.id;
   editor.setSource(source);
@@ -631,6 +517,8 @@ function applySharedState(): void {
   if (!ok) editor.setCurrentLine(diagnostics[0]?.line ?? 0);
   if (shared.zoom !== undefined && shared.x !== undefined && shared.y !== undefined) {
     scene?.setCamera(shared.x, shared.y, shared.zoom);
+  } else if (shared.block) {
+    scene?.focusNode(shared.block, false);
   }
   updateUI(true);
 }
@@ -652,6 +540,12 @@ stepClockButton.addEventListener('click', () => {
 resetButton.addEventListener('click', resetCpu);
 themeButton.addEventListener('click', () => {
   applyTheme(theme === 'dark' ? 'light' : 'dark');
+  // Only a deliberate choice is kept; opening a shared link is not one.
+  try {
+    localStorage.setItem('nandwich-theme', theme);
+  } catch {
+    // Ignore storage failures.
+  }
   scheduleHash();
 });
 tourButton.addEventListener('click', () => {
@@ -673,6 +567,7 @@ shareButton.addEventListener('click', () => {
 el<HTMLButtonElement>('tour-next').addEventListener('click', nextTour);
 el<HTMLButtonElement>('tour-prev').addEventListener('click', prevTour);
 el<HTMLButtonElement>('tour-close').addEventListener('click', endTour);
+el<HTMLButtonElement>('timing').addEventListener('click', () => timing?.toggle());
 el<HTMLButtonElement>('zoom-in').addEventListener('click', () => scene?.zoomBy(1.3));
 el<HTMLButtonElement>('zoom-out').addEventListener('click', () => scene?.zoomBy(1 / 1.3));
 el<HTMLButtonElement>('fit').addEventListener('click', () => scene?.fitAll());
@@ -715,8 +610,10 @@ document.addEventListener('visibilitychange', () => {
 });
 window.addEventListener('keydown', (event) => {
   const target = event.target as HTMLElement | null;
-  const typing = target && (target.tagName === 'TEXTAREA' || target.tagName === 'INPUT' || target.tagName === 'SELECT');
-  if (typing) return;
+  const typing = target && (target.isContentEditable || target.tagName === 'TEXTAREA' || target.tagName === 'INPUT' || target.tagName === 'SELECT');
+  if (typing || event.metaKey || event.ctrlKey || event.altKey) return;
+  // Space and Enter belong to whatever control has the focus.
+  if (event.key === ' ' && target?.closest('button, summary, a, select')) return;
   if (event.key === ' ') {
     event.preventDefault();
     setRunning(!running);
@@ -728,6 +625,8 @@ window.addEventListener('keydown', (event) => {
     doStep();
   } else if (event.key.toLowerCase() === 'r') {
     resetCpu();
+  } else if (event.key.toLowerCase() === 'g') {
+    timing?.toggle();
   } else if (event.key.toLowerCase() === 't') {
     if (tourIndex >= 0) endTour();
     else startTour();
@@ -758,50 +657,102 @@ scene?.onFocus((path) => {
   renderCrumb(path);
   scheduleHash();
 });
+if (scene) renderCrumb(scene.focusPath());
 
 let lastFrame = performance.now();
+
+function hitBreakpoint(): void {
+  const line = lineForWord[cpu.readPc()] ?? 0;
+  lastLine = line;
+  lastWord = code[cpu.readPc()] ?? 0;
+  setRunning(false);
+  updateUI(true);
+  editor.setCurrentLine(line, true);
+  showToast(`Breakpoint at line ${line}`);
+}
+
+/** Clocks the gate-level engine one at a time. Returns false on a breakpoint. */
+function runEvents(count: number, deadline: number): number {
+  let done = 0;
+  while (done < count && !cpu.isHalted()) {
+    const pc = cpu.readPc();
+    lastLine = lineForWord[pc] ?? 0;
+    lastWord = code[pc] ?? 0;
+    cpu.step();
+    done++;
+    if (breaks[cpu.readPc()]) break;
+    if (performance.now() > deadline) break;
+  }
+  return done;
+}
+
+function runCompiled(count: number): number {
+  const done = cpu.runFast(count, breaks);
+  const pc = cpu.readPc();
+  lastLine = lineForWord[pc] ?? 0;
+  lastWord = code[pc] ?? 0;
+  return done;
+}
+
+let rateWindow = performance.now();
+let rateCycles = 0;
+
 function frame(now: number): void {
   const dt = Math.min(0.12, (now - lastFrame) / 1000);
   lastFrame = now;
   if (running) {
-    if (speedHz >= HZ_MAX) {
-      const start = performance.now();
-      let count = 0;
-      while (count < 2000 && performance.now() - start < 7) {
-        if (cpu.isHalted()) break;
-        const pc = cpu.readPc();
-        lastLine = lineForWord[pc] ?? 0;
-        lastWord = code[pc] ?? 0;
-        cpu.step();
-        cycles++;
-        count++;
+    const start = performance.now();
+    const before = cycles;
+    const max = speedHz >= HZ_MAX;
+    accumulator = max ? 0 : accumulator + dt * speedHz;
+    let want = max ? Infinity : Math.floor(accumulator);
+    if (!max) accumulator -= want;
+    let chunk = 1024;
+    while (want > 0 && running) {
+      let done: number;
+      const ask = Math.min(want, chunk);
+      if (cpu.canRunFast && ask > 24) {
+        done = runCompiled(ask);
+        chunk = Math.min(65536, chunk * 2);
+      } else {
+        done = runEvents(Math.min(want, 256), start + 7);
       }
-    } else {
-      accumulator += dt * speedHz;
-      let count = Math.floor(accumulator);
-      accumulator -= count;
-      if (count > 3000) {
-        count = 3000;
-        accumulator = 0;
+      cycles += done;
+      want -= done;
+      if (cpu.isHalted()) break;
+      if (done > 0 && breaks[cpu.readPc()]) {
+        hitBreakpoint();
+        break;
       }
-      for (let i = 0; i < count; i++) {
-        if (cpu.isHalted()) break;
-        const pc = cpu.readPc();
-        lastLine = lineForWord[pc] ?? 0;
-        lastWord = code[pc] ?? 0;
-        cpu.step();
-        cycles++;
-      }
+      if (performance.now() - start > 7) break;
+    }
+    rateCycles += cycles - before;
+    if (now - rateWindow > 500) {
+      clockRate = (rateCycles * 1000) / (now - rateWindow);
+      rateCycles = 0;
+      rateWindow = now;
     }
     if (cpu.isHalted()) {
       setRunning(false);
       updateUI(true);
     }
+  } else {
+    rateCycles = 0;
+    rateWindow = now;
+    clockRate = 0;
   }
   updateUI();
   requestAnimationFrame(frame);
 }
 
+if (scene) {
+  timing = new TimingPanel(cpu, scene, {
+    stop: () => setRunning(false),
+    nextClock: () => doStep(),
+  });
+}
+// Until the module is ready every clock goes through the event-driven engine.
+cpu.compile().catch(() => showToast('WebAssembly is unavailable; using the event-driven engine'));
 applySharedState();
 if (location.hash.length === 0) writeHash();
 if (diagnostics.length === 0) setRunning(true);
